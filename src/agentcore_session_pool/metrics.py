@@ -24,7 +24,8 @@ class Stats:
     keepalive_pings: int = 0
     prewarmed: int = 0  # sessions the keeper started to honour min_free (this costs money)
     stopped: int = 0
-    stop_errors: int = 0
+    stop_errors: int = 0  # failed attempts; a pooled session is tried again
+    stops_abandoned: int = 0  # never confirmed stopped; left to the runtime's idle timeout
     store_errors: int = 0
     housekeeping_errors: int = 0  # housekeeping / keeper passes that raised; they keep running
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)

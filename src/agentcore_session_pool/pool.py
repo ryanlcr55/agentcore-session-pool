@@ -36,6 +36,7 @@ POLL_MIN_S = 0.025
 POLL_MAX_S = 0.5
 LOCAL_RECHECK_S = 1.0
 SATURATED_CALLBACK_EVERY_S = 1.0
+STOP_RETRY_S = 30.0  # a stop not confirmed after this long is made again, by any process
 
 
 class PoolExhausted(Exception):
@@ -116,13 +117,15 @@ class SessionPool:
         self._booking_due = 0.0  # time.monotonic() at which it may be used
         self._alarm_for: Grant | None = None  # the booking a parked waiter sleeps towards
         self._stops_lock = threading.Lock()
-        self._pending_stops = 0  # queued StopRuntimeSession calls: still live at AWS
+        self._stops_under_way: set[str] = set()  # queued or running in this process
+        self._stop_errors_unreported = 0
+        self._last_stop_warning = -math.inf
         self._housekeeping_lock = threading.Lock()
         self._housekeeping_queued = False
         self._callback_lock = threading.Lock()
 
     def _reset_after_fork(self) -> None:
-        """In a forked child, the parent's waiters, threads and queued stops don't exist."""
+        """In a forked child, the parent's waiters and threads don't exist."""
         self._init_process_state()
         self.stats._reset_after_fork()
         self._limiter._reset_after_fork()
@@ -206,10 +209,15 @@ class SessionPool:
             self.notify()
 
     def renew(self, lease: Lease) -> bool:
-        """Extend a lease during a long or streaming request."""
+        """Extend a lease during a long or streaming request. False once the lease is
+        known to be lost; while the store can't be reached it is not known, so True."""
         if not lease.managed:
             return True
-        ok = self.store.renew(lease, self.clock(), self.config.pool.lease_ttl_s)
+        try:
+            ok = self.store.renew(lease, self.clock(), self.config.pool.lease_ttl_s)
+        except StoreUnavailable:
+            self.stats.inc("store_errors")
+            return True
         if not ok:
             self.stats.inc("stale_releases")
         return ok
@@ -219,17 +227,21 @@ class SessionPool:
         is a false-warm hand-out."""
         if cold is None or not lease.managed or not lease.reused:
             return
-        if cold:
-            self.stats.inc("false_warm")
-            self.store.mark_recreated(lease.session_id, self.clock())
-        else:
+        if not cold:
             self.stats.inc("warm_hits")
+            return
+        self.stats.inc("false_warm")
+        try:
+            self.store.mark_recreated(lease.session_id, self.clock())
+        except StoreUnavailable:  # its age stays as it was: lent a little less long
+            self.stats.inc("store_errors")
 
     # -- operations -------------------------------------------------------
     def housekeep(self) -> None:
-        """Take back expired leases, forget sessions the runtime has reclaimed and, with
-        session.on_retire: stop, stop the ones no longer lent. Borrowing runs this by
-        itself every pool.housekeeping_interval_s; call it to force a pass."""
+        """Take back expired leases, forget sessions the runtime has reclaimed, make the
+        stops still owed and, with session.on_retire: stop, stop the sessions no longer
+        lent. Borrowing runs this by itself every pool.housekeeping_interval_s; call it
+        to force a pass."""
         now = self.clock()
         reaped = self.store.reap(now, self.idle_timeout_s)
         for sid in reaped.expired_leases:
@@ -238,17 +250,26 @@ class SessionPool:
             self.stats.inc("lease_expired")
             self._stop(sid)
         self.stats.inc("idle_expired", len(reaped.idle_gone))
+        self.stats.inc("stops_abandoned", len(reaped.stops_abandoned))
+        if reaped.stops_abandoned:
+            _log.warning(
+                "gave up stopping %d session(s) whose idle timeout has passed; "
+                "the runtime reclaims idle sessions by itself",
+                len(reaped.stops_abandoned),
+            )
+        if reaped.idle_gone or reaped.stops_abandoned:
+            self.notify(everyone=True)  # all of that is settled before the store is asked again
+        for sid in self.store.stops_due(now, STOP_RETRY_S):
+            self._stop(sid)  # one that failed, or that its process never got to make
         if self.config.session.on_retire == "stop":
             idle_cut, age_cut = self.cutoffs(now)
-            while (victim := self.store.pop_draining(idle_cut, age_cut)) is not None:
+            while (victim := self.store.pop_draining(now, idle_cut, age_cut)) is not None:
                 self._stop(victim)
-        if reaped.idle_gone:
-            self.notify(everyone=True)
 
     def flush(self, timeout: float = 30.0) -> int:
         """Call after deploying a new runtime version: nothing currently pooled is lent
         again. Waits up to timeout for the pooled sessions to be stopped."""
-        ids = self.store.flush()
+        ids = self.store.flush(self.clock())
         for sid in ids:
             self._stop(sid)
         self.join(timeout)
@@ -273,10 +294,10 @@ class SessionPool:
             "free": st.free,
             "draining": st.draining,
             "leased": st.leased,
+            "stopping": st.stopping,
             "capacity": self.config.pool.capacity,
             "saturation": st.leased / self.config.pool.capacity,
             "waiting": self._waiting,
-            "pending_stops": self._pending_stops,
         }
 
     def notify(self, everyone: bool = False) -> None:
@@ -420,7 +441,7 @@ class SessionPool:
         lease = self._register(now)
         if lease is None:
             # Full, but maybe only with sessions we no longer lend: stop one to free its slot.
-            victim = self.store.pop_draining(idle_cut, age_cut)
+            victim = self.store.pop_draining(now, idle_cut, age_cut)
             if victim:
                 self._stop(victim)
                 lease = self._register(now)  # succeeds once that stop is done
@@ -428,11 +449,7 @@ class SessionPool:
 
     def _register(self, now: float) -> Lease | None:
         p = self.config.pool
-        # A session being stopped is still alive at AWS: it keeps its slot until then.
-        room = p.capacity - self._pending_stops
-        if room <= 0:
-            return None
-        return self.store.register(new_session_id(), self.owner, now, p.lease_ttl_s, room)
+        return self.store.register(new_session_id(), self.owner, now, p.lease_ttl_s, p.capacity)
 
     def _new_session(self, now: float) -> Lease | None:
         """A brand-new pooled session if the rate limit and capacity allow (for keep-warm)."""
@@ -472,6 +489,25 @@ class SessionPool:
             except Exception:  # an alerting hook must not fail the request
                 _log.exception("on_saturated callback failed")
 
+    def _report_failed_stop(self, error: Exception) -> None:
+        """One warning per retry period, however many stops fail. An outage must not
+        flood the log, but a stop that never works (a missing permission, say) leaves
+        sessions holding their places: the log has to say why."""
+        now = self._elapsed()
+        with self._stops_lock:
+            self._stop_errors_unreported += 1
+            if 0 <= now - self._last_stop_warning < STOP_RETRY_S:
+                return
+            failed, self._stop_errors_unreported = self._stop_errors_unreported, 0
+            self._last_stop_warning = now
+        _log.warning(
+            "could not stop %d session(s); latest error: %r. A pooled session keeps its "
+            "place and the stop is tried again every %.0f s until its idle timeout",
+            failed,
+            error,
+            STOP_RETRY_S,
+        )
+
     # -- internals: background work ---------------------------------------
     def _housekeep_if_due(self) -> None:
         now = self._elapsed()
@@ -496,21 +532,32 @@ class SessionPool:
                 self._housekeeping_queued = False
 
     def _stop(self, session_id: str, holds_slot: bool = True) -> None:
-        """holds_slot: a pooled session, which counts against capacity until it is
-        stopped. Overflow and fallback sessions never counted."""
-        if holds_slot:
-            with self._stops_lock:
-                self._pending_stops += 1
+        """holds_slot: a pooled session, which the store keeps, counted against capacity,
+        until its stop is confirmed. Overflow and fallback sessions never counted."""
+        with self._stops_lock:
+            if session_id in self._stops_under_way:
+                return  # the store offered it again while our own stop is still queued
+            self._stops_under_way.add(session_id)
         self._background.submit(functools.partial(self._stop_now, session_id, holds_slot))
 
     def _stop_now(self, session_id: str, holds_slot: bool) -> None:
         try:
             self.runtime.stop(session_id)
-            self.stats.inc("stopped")
-        except Exception:  # stopping is best effort; the idle timeout is the backstop
+        except Exception as error:
+            # A pooled session keeps its slot, since it is still alive: housekeeping
+            # tries again, and the idle timeout is the backstop.
             self.stats.inc("stop_errors")
+            self._report_failed_stop(error)
+            return
         finally:
-            if holds_slot:
-                with self._stops_lock:
-                    self._pending_stops -= 1
-                self.notify()  # its slot is free now
+            with self._stops_lock:
+                self._stops_under_way.discard(session_id)
+        self.stats.inc("stopped")
+        if not holds_slot:
+            return
+        try:
+            self.store.stopped(session_id)
+        except StoreUnavailable:  # the store still waits for it: the retry reports again
+            self.stats.inc("store_errors")
+            return
+        self.notify()  # its slot is free now

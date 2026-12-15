@@ -43,6 +43,10 @@ class StoreContract:
         st = self.store.snapshot(idle_cutoff, age_cutoff)
         return st.free, st.draining, st.leased
 
+    def stopping(self):
+        """Sessions on their way out: no longer lent, still holding a slot."""
+        return self.store.snapshot(ANY, ANY).stopping
+
     # -- borrowing --------------------------------------------------------
     def test_an_empty_store_lends_nothing(self):
         self.assertIsNone(self.borrow(0))
@@ -62,8 +66,10 @@ class StoreContract:
         self.assertIsNone(self.store.register("extra", "a", 0, TTL, ROOM))
         self.store.release(leases[0], 1)  # a free session still holds its slot
         self.assertIsNone(self.store.register("extra", "a", 2, TTL, ROOM))
-        self.store.release(leases[1], 3, retire=True)  # a retired one does not
-        self.assertIsNotNone(self.store.register("extra", "a", 4, TTL, ROOM))
+        self.store.release(leases[1], 3, retire=True)  # nor does one that is being stopped
+        self.assertIsNone(self.store.register("extra", "a", 4, TTL, ROOM))
+        self.store.stopped(leases[1].session_id)  # gone at the runtime: its slot is free
+        self.assertIsNotNone(self.store.register("extra", "a", 5, TTL, ROOM))
 
     def test_the_same_session_is_not_registered_twice(self):
         self.add("s1")
@@ -128,7 +134,8 @@ class StoreContract:
         lease = self.add("s1", now=0)
         self.assertEqual(self.store.reap(TTL - 1, 900).expired_leases, [])
         self.assertEqual(self.store.reap(TTL + 1, 900).expired_leases, ["s1"])
-        self.assertEqual(self.counts(), (0, 0, 0))  # gone: the caller stops it
+        self.assertEqual(self.counts(), (0, 0, 0))  # never lent again: the caller stops it
+        self.assertEqual(self.stopping(), 1)
         self.assertEqual(self.store.release(lease, TTL + 2), "stale")
         self.assertFalse(self.store.renew(lease, TTL + 2, TTL))
 
@@ -149,29 +156,124 @@ class StoreContract:
     def test_pop_draining_removes_sessions_too_idle_to_lend(self):
         self.add_free("stale", used=10)
         self.add_free("fresh", used=50)
-        self.assertEqual(self.store.pop_draining(20, ANY), "stale")
-        self.assertIsNone(self.store.pop_draining(20, ANY))  # "fresh" is still lendable
+        self.assertEqual(self.store.pop_draining(60, 20, ANY), "stale")
+        self.assertIsNone(self.store.pop_draining(60, 20, ANY))  # "fresh" is still lendable
         self.assertEqual(self.counts(idle_cutoff=20), (1, 0, 0))
+        self.assertEqual(self.stopping(), 1)
 
     def test_pop_draining_removes_a_session_borrowing_found_too_old(self):
         self.add_free("old", created=0, used=95)
         self.assertIsNone(self.borrow(100, age_cutoff=50))
-        self.assertEqual(self.store.pop_draining(ANY, 50), "old")
+        self.assertEqual(self.store.pop_draining(100, ANY, 50), "old")
         self.assertEqual(self.counts(), (0, 0, 0))
+        self.assertEqual(self.stopping(), 1)
 
-    def test_retire_removes_a_session(self):
+    def test_retire_takes_a_session_out_of_lending(self):
         self.add_free("s1")
-        self.assertTrue(self.store.retire("s1"))
-        self.assertFalse(self.store.retire("s1"))
-        self.assertIsNone(self.borrow(1))
+        self.assertTrue(self.store.retire("s1", 1))
+        self.assertFalse(self.store.retire("s1", 2))  # already on its way out
+        self.assertFalse(self.store.retire("unknown", 2))
+        self.assertIsNone(self.borrow(3))
+        self.assertEqual(self.stopping(), 1)
+
+    def test_retire_fences_off_the_current_holder(self):
+        lease = self.add("s1")
+        self.assertTrue(self.store.retire("s1", 1))
+        self.assertEqual(self.store.release(lease, 2), "stale")
+        self.assertFalse(self.store.renew(lease, 2, TTL))
 
     def test_flush_returns_free_sessions_and_retires_lent_ones_on_return(self):
         self.add_free("free")
         lent = self.add("lent")
-        self.assertEqual(self.store.flush(), ["free"])
+        self.assertEqual(self.store.flush(1), ["free"])
         self.assertEqual(self.counts(), (0, 0, 1))
-        self.assertEqual(self.store.release(lent, 1), "retired")
+        self.assertEqual(self.store.release(lent, 2), "retired")
         self.assertEqual(self.counts(), (0, 0, 0))
+        self.assertEqual(self.stopping(), 2)  # both wait for their stop
+
+    # -- sessions being stopped -------------------------------------------
+    def test_a_session_being_stopped_keeps_its_slot_until_it_is_gone(self):
+        for i in range(ROOM):
+            self.add_free(f"s{i}")
+        self.assertEqual(self.store.pop_draining(10, 5, ANY), "s0")  # still alive at the runtime
+        self.assertIsNone(self.store.register("extra", "a", 11, TTL, ROOM))
+        self.store.stopped("s0")
+        self.assertEqual(self.stopping(), 0)
+        self.assertIsNotNone(self.store.register("extra", "a", 12, TTL, ROOM))
+
+    def test_a_session_being_stopped_is_never_lent(self):
+        self.store.release(self.add("s1"), 1, retire=True)
+        self.assertIsNone(self.borrow(2))
+        self.assertEqual(self.store.lease_due("keeper", 2, TTL, ANY, ANY, 2, 5), [])
+        self.assertIsNone(self.store.pop_draining(2, ANY, ANY))  # already taken out
+
+    def test_stopped_only_removes_sessions_being_stopped(self):
+        self.add_free("idle")
+        lent = self.add("lent")
+        for session_id in ("idle", "lent", "unknown"):
+            self.store.stopped(session_id)  # a late or mistaken report changes nothing
+        self.assertEqual(self.counts(), (1, 0, 1))
+        self.assertEqual(self.store.release(lent, 1), "freed")
+
+    def test_a_stop_nobody_confirmed_comes_due_again(self):
+        self.store.release(self.add("s1"), 10, retire=True)  # whoever retired it tries first
+        self.assertEqual(self.store.stops_due(39, 30), [])
+        self.assertEqual(self.store.stops_due(40, 30), ["s1"])  # it never reported back
+        self.assertEqual(self.store.stops_due(41, 30), [])  # the new attempt gets its time too
+        self.assertEqual(self.store.stops_due(70, 30), ["s1"])
+        self.store.stopped("s1")
+        self.assertEqual(self.store.stops_due(500, 30), [])
+
+    def test_every_way_out_starts_the_wait_for_a_stop(self):
+        self.add_free("idle", used=0)
+        self.add_free("flushed", used=5)
+        self.add("expired", now=0)
+        self.add("retired", now=0)
+        self.assertEqual(self.store.reap(TTL - 1, 900).expired_leases, [])
+        self.assertTrue(self.store.retire("retired", TTL - 1))
+        self.assertEqual(self.store.pop_draining(TTL, 1, ANY), "idle")
+        self.assertEqual(self.store.reap(TTL, 900).expired_leases, ["expired"])
+        self.assertEqual(self.store.flush(TTL), ["flushed"])
+        self.assertEqual(self.store.stops_due(TTL + 9, 10), ["retired"])
+        self.assertEqual(sorted(self.store.stops_due(TTL + 10, 10)), ["expired", "flushed", "idle"])
+
+    def test_reap_gives_up_a_stop_once_the_session_has_idled_out(self):
+        self.store.release(self.add("s1"), 100, retire=True)  # in use until now
+        self.assertEqual(self.store.reap(999, 900).stops_abandoned, [])
+        self.assertEqual(self.stopping(), 1)
+        self.assertEqual(self.store.reap(1000, 900).stops_abandoned, ["s1"])
+        self.assertEqual(self.stopping(), 0)
+        self.assertEqual(self.store.stops_due(2000, 30), [])
+
+    def test_a_session_taken_out_while_free_idles_out_from_its_last_use(self):
+        self.add_free("idle", used=0)
+        self.assertEqual(self.store.pop_draining(500, 1, ANY), "idle")
+        self.assertEqual(self.store.reap(899, 900).stops_abandoned, [])
+        self.assertEqual(self.store.reap(900, 900).stops_abandoned, ["idle"])  # not 500 + 900
+
+    def test_a_session_being_stopped_is_not_revived(self):
+        lease = self.add("s1")
+        self.store.release(lease, 1, retire=True)
+        self.store.mark_recreated("s1", 2)  # a late report from its last holder
+        self.assertEqual(self.store.release(lease, 3), "stale")
+        self.assertIsNone(self.borrow(4))
+        self.assertEqual((self.counts(), self.stopping()), ((0, 0, 0), 1))
+
+    def test_every_slot_comes_back_whichever_way_its_session_went(self):
+        self.add_free("drained", used=0)
+        self.add_free("idles out", used=5)
+        self.store.release(self.add("stopped"), 0, retire=True)
+        self.store.release(self.add("never stopped"), 0, retire=True)
+        self.assertEqual(self.store.pop_draining(6, 1, ANY), "drained")
+        self.store.stopped("stopped")
+        self.store.stopped("drained")
+        reaped = self.store.reap(905, 900)
+        self.assertEqual(reaped.idle_gone, ["idles out"])
+        self.assertEqual(reaped.stops_abandoned, ["never stopped"])
+        self.assertEqual(self.store.snapshot(ANY, ANY).total, 0)
+        for i in range(ROOM):
+            self.add(f"new{i}", now=906)
+        self.assertIsNone(self.store.register("one too many", "a", 906, TTL, ROOM))
 
     def test_a_recreated_session_counts_as_new(self):
         self.add_free("s1", created=0, used=90)
@@ -211,6 +313,24 @@ class StoreContract:
         self.run_together(register, 32)
         self.assertEqual(len(won), ROOM)
         self.assertEqual(self.counts(), (0, 0, ROOM))
+
+    def test_sessions_never_outnumber_capacity_while_some_are_being_stopped(self):
+        most, lock = [0], threading.Lock()
+
+        def churn(i):
+            for step in range(100):
+                lease = self.store.register(f"s{i}-{step}", "a", step, TTL, ROOM)
+                if lease is None:
+                    continue
+                st = self.store.snapshot(ANY, ANY)
+                with lock:
+                    most[0] = max(most[0], st.total)
+                self.assertEqual(self.store.release(lease, step, retire=True), "retired")
+                self.store.stopped(lease.session_id)
+
+        self.run_together(churn, 16)
+        self.assertLessEqual(most[0], ROOM)
+        self.assertEqual(self.store.snapshot(ANY, ANY).total, 0)
 
     def test_concurrent_borrowers_never_share_a_session(self):
         for i in range(ROOM):

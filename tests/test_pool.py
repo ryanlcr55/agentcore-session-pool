@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 
 from agentcore_session_pool import (
+    BotoRuntime,
     ConfigError,
     Keeper,
     MemoryStore,
@@ -316,6 +317,44 @@ class KeepWarm(unittest.TestCase):
         self.assertEqual(pool.config.keep_warm.effective_min_free(clock.t), 0)
 
 
+class BotoStop(unittest.TestCase):
+    """BotoRuntime.stop against a stand-in client: boto3 itself is not needed."""
+
+    class NotFound(Exception):
+        pass
+
+    def runtime(self, error):
+        calls, not_found = [], self.NotFound
+
+        class Client:
+            class exceptions:
+                ResourceNotFoundException = not_found
+
+            def stop_runtime_session(self, **kwargs):
+                calls.append(kwargs)
+                if error is not None:
+                    raise error
+
+        rt = BotoRuntime.__new__(BotoRuntime)  # skip __init__: it builds real clients
+        rt.arn, rt.qualifier, rt._data = "arn", "DEFAULT", Client()
+        return rt, calls
+
+    def test_stop_names_the_session(self):
+        rt, calls = self.runtime(None)
+        rt.stop("s" * 33)
+        expected = {"agentRuntimeArn": "arn", "qualifier": "DEFAULT", "runtimeSessionId": "s" * 33}
+        self.assertEqual(calls, [expected])
+
+    def test_a_session_already_gone_counts_as_stopped(self):
+        rt, _ = self.runtime(self.NotFound())
+        rt.stop("s" * 33)  # the pool must not keep trying to stop it
+
+    def test_any_other_failure_is_raised_so_the_pool_tries_again(self):
+        rt, _ = self.runtime(OSError("network"))
+        with self.assertRaises(OSError):
+            rt.stop("s" * 33)
+
+
 class Resilience(unittest.TestCase):
     def test_store_outage_degrades_to_fresh_sessions(self):
         class Down(MemoryStore):
@@ -328,6 +367,38 @@ class Resilience(unittest.TestCase):
         self.assertEqual(pool.stats.store_errors, 1)
         pool.release(lease)
         self.assertEqual(rt.stopped, [lease.session_id])
+
+    def test_store_outage_does_not_fail_a_release_that_reports_cold(self):
+        class Flaky(MemoryStore):
+            down = False
+
+            def mark_recreated(self, session_id, now):
+                if self.down:
+                    raise StoreUnavailable("redis is down")
+                super().mark_recreated(session_id, now)
+
+            def release(self, lease, now, retire=False):
+                if self.down:
+                    raise StoreUnavailable("redis is down")
+                return super().release(lease, now, retire)
+
+        store = Flaky()
+        pool, _, _ = make(store=store)
+        pool.release(pool.try_acquire())
+        again = pool.try_acquire()
+        store.down = True
+        pool.release(again, cold=True)  # must not raise into the caller's request
+        self.assertEqual((pool.stats.false_warm, pool.stats.store_errors), (1, 2))
+
+    def test_store_outage_does_not_tell_a_holder_its_lease_is_lost(self):
+        class Down(MemoryStore):
+            def renew(self, lease, now, lease_ttl_s):
+                raise StoreUnavailable("redis is down")
+
+        pool, _, _ = make(store=Down())
+        lease = pool.try_acquire()
+        self.assertTrue(pool.renew(lease))  # not known to be lost: keep going
+        self.assertEqual((pool.stats.store_errors, pool.stats.stale_releases), (1, 0))
 
     def test_stop_failure_does_not_break_release(self):
         class Flaky(FakeRuntime):

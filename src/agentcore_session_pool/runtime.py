@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from typing import Protocol
 
@@ -14,7 +15,8 @@ class RuntimeClient(Protocol):
         """Cheap invoke that restarts the idle timer. True if it landed on a new microVM."""
 
     def stop(self, session_id: str) -> None:
-        """Terminate the session's microVM now."""
+        """Terminate the session's microVM now. Raise if that could not be done, so the
+        pool tries again; a session that is already gone is not an error."""
 
 
 class BotoRuntime:
@@ -52,8 +54,10 @@ class BotoRuntime:
         return bool(body.get("cold_start", False))
 
     def stop(self, session_id: str) -> None:
-        self._data.stop_runtime_session(
-            agentRuntimeArn=self.arn,
-            qualifier=self.qualifier,
-            runtimeSessionId=session_id,
-        )
+        already_gone = self._data.exceptions.ResourceNotFoundException
+        with contextlib.suppress(already_gone):  # terminated before we asked: fine
+            self._data.stop_runtime_session(
+                agentRuntimeArn=self.arn,
+                qualifier=self.qualifier,
+                runtimeSessionId=session_id,
+            )

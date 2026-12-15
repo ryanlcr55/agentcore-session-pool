@@ -24,6 +24,7 @@ from agentcore_session_pool import (
 from agentcore_session_pool import background as background_module
 from agentcore_session_pool.background import Background
 from agentcore_session_pool.limits import RateLimiter
+from agentcore_session_pool.pool import STOP_RETRY_S
 from support import IDLE, REAL_TIME, Clock, FakeRuntime, make
 
 NO_LIMIT = {"max_new_sessions_per_s": None}
@@ -234,6 +235,190 @@ class BackgroundStops(unittest.TestCase):
         pool.release(held)
         self.assertTrue(pool.try_acquire().reused)
         gate.set()
+
+
+class StopsOwed(unittest.TestCase):
+    """A pooled session that left lending holds its slot until it is known to be gone."""
+
+    LOG = "agentcore_session_pool.pool"
+
+    class NeverStops(FakeRuntime):
+        def stop(self, session_id):
+            raise PermissionError("not authorized to perform StopRuntimeSession")
+
+    def test_a_failed_stop_says_why(self):
+        # A stop that can never work (a missing permission) fills the pool with sessions
+        # waiting to be stopped: the log has to show the cause.
+        pool, _, _ = make(capacity=1, runtime=self.NeverStops())
+        with self.assertLogs(self.LOG, "WARNING") as logs:
+            pool.release(pool.try_acquire(), healthy=False)
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("StopRuntimeSession", logs.output[0])
+        self.assertIn("1 session", logs.output[0])
+
+    def test_many_failed_stops_do_not_flood_the_log(self):
+        pool, clock, _ = make(capacity=50, runtime=self.NeverStops())
+        leases = [pool.try_acquire() for _ in range(50)]
+        with self.assertLogs(self.LOG, "WARNING") as logs:
+            for lease in leases[:20]:
+                pool.release(lease, healthy=False)
+        self.assertEqual(len(logs.records), 1)  # the first; the other 19 are only counted
+        clock.advance(STOP_RETRY_S)
+        with self.assertLogs(self.LOG, "WARNING") as logs:
+            pool.release(leases[20], healthy=False)
+        self.assertIn("20 session", logs.output[0])  # 19 not yet reported, and this one
+        self.assertEqual(pool.stats.stop_errors, 21)
+
+    def test_giving_up_on_a_stop_is_reported(self):
+        pool, clock, _ = make(capacity=1, runtime=self.NeverStops())
+        with self.assertLogs(self.LOG, "WARNING"):
+            pool.release(pool.try_acquire(), healthy=False)
+        clock.advance(IDLE)
+        with self.assertLogs(self.LOG, "WARNING") as logs:
+            pool.housekeep()
+        self.assertIn("gave up stopping 1 session", logs.output[0])
+        self.assertEqual(pool.stats.stops_abandoned, 1)
+
+    def test_a_failed_stop_keeps_the_slot_and_is_made_again(self):
+        class FailsOnce(FakeRuntime):
+            def stop(self, session_id):
+                if not self.stopped:
+                    self.stopped.append("failed")
+                    raise OSError("network")
+                super().stop(session_id)
+
+        pool, clock, rt = make(capacity=1, runtime=FailsOnce())
+        broken = pool.try_acquire()
+        pool.release(broken, healthy=False)
+        self.assertEqual((pool.stats.stop_errors, pool.state().stopping), (1, 1))
+        self.assertEqual(pool.snapshot()["stopping"], 1)
+        self.assertIsNone(pool.try_acquire())  # still alive at the runtime
+        clock.advance(STOP_RETRY_S - 1)
+        pool.housekeep()
+        self.assertEqual(pool.state().stopping, 1)  # not yet time to try again
+        clock.advance(1)
+        pool.housekeep()
+        self.assertEqual(rt.stopped, ["failed", broken.session_id])
+        self.assertEqual((pool.stats.stopped, pool.state().total), (1, 0))
+        self.assertIsNotNone(pool.try_acquire())
+
+    def test_a_stop_that_never_works_is_left_to_the_idle_timeout(self):
+        class Down(FakeRuntime):
+            def stop(self, session_id):
+                raise OSError("network")
+
+        pool, clock, _ = make(capacity=1, runtime=Down())
+        pool.release(pool.try_acquire(), healthy=False)
+        clock.advance(IDLE - 1)
+        pool.housekeep()
+        self.assertEqual((pool.state().stopping, pool.stats.stops_abandoned), (1, 0))
+        clock.advance(1)  # idle since it left lending: the runtime has reclaimed it
+        pool.housekeep()
+        self.assertEqual((pool.state().total, pool.stats.stops_abandoned), (0, 1))
+        self.assertIsNotNone(pool.try_acquire())
+
+    def test_a_stop_its_process_never_made_is_made_by_another(self):
+        store, clock = MemoryStore(), Clock()
+        pool, _, rt = make(store=store, clock=clock)
+        orphan = store.register("o" * 33, "a process that died", clock.t, 120, 3)
+        store.release(orphan, clock.t, retire=True)  # ...before it could stop this one
+        pool.housekeep()
+        self.assertEqual(rt.stopped, [])  # that process may still be at it
+        clock.advance(STOP_RETRY_S)
+        pool.housekeep()
+        self.assertEqual(rt.stopped, [orphan.session_id])
+        self.assertEqual(pool.state().total, 0)
+
+    def test_pools_on_one_store_count_each_others_stops(self):
+        gate = threading.Event()
+
+        class Stuck(FakeRuntime):
+            def stop(self, session_id):
+                gate.wait(5)
+
+        store, clock = MemoryStore(), Clock()
+        first, _, _ = make(
+            capacity=1, store=store, clock=clock, runtime=Stuck(), background_threads=1
+        )
+        second, _, _ = make(capacity=1, store=store, clock=clock)
+        first.release(first.try_acquire(), healthy=False)  # its stop is under way
+        self.assertIsNone(second.try_acquire())  # one session is all the two may have
+        gate.set()
+        self.assertTrue(first.join(5))
+        self.assertIsNotNone(second.try_acquire())
+
+    def test_a_stop_still_queued_here_is_not_queued_again(self):
+        gate = threading.Event()
+
+        class Slow(FakeRuntime):
+            def stop(self, session_id):
+                gate.wait(5)
+                super().stop(session_id)
+
+        pool, clock, rt = make(capacity=3, runtime=Slow(), background_threads=1)
+        for lease in [pool.try_acquire() for _ in range(3)]:
+            pool.release(lease)
+        self.assertEqual(pool.flush(timeout=0.01), 3)  # one stop running, two behind it
+        for _ in range(3):
+            clock.advance(STOP_RETRY_S)
+            pool.housekeep()  # the store offers them again: nobody reported back yet
+        gate.set()
+        self.assertTrue(pool.join(5))
+        self.assertEqual(len(rt.stopped), 3)
+        self.assertEqual(pool.state().total, 0)
+
+    def test_a_stop_given_up_wakes_a_waiter(self):
+        class Down(FakeRuntime):
+            def stop(self, session_id):
+                raise OSError("network")
+
+        pool, clock, _ = make(capacity=1, runtime=Down())
+        pool.release(pool.try_acquire(), healthy=False)
+        got = []
+        waiter = threading.Thread(target=lambda: got.append(pool.acquire(timeout=5)))
+        waiter.start()
+        while pool.waiting == 0:
+            time.sleep(0.001)
+        clock.advance(IDLE)
+        pool.housekeep()
+        waiter.join(0.3)  # sooner than a waiter would look again by itself
+        self.assertEqual(len(got), 1)
+
+    def test_one_failing_step_does_not_lose_what_housekeeping_already_did(self):
+        class NoRetries(MemoryStore):
+            def stops_due(self, now, retry_after_s):
+                raise StoreUnavailable("redis is down")
+
+        class Down(FakeRuntime):
+            def stop(self, session_id):
+                raise OSError("network")
+
+        pool, clock, _ = make(capacity=1, store=NoRetries(), runtime=Down())
+        pool.release(pool.try_acquire(), healthy=False)
+        clock.advance(IDLE)
+        with self.assertRaises(StoreUnavailable):
+            pool.housekeep()
+        self.assertEqual((pool.stats.stops_abandoned, pool.state().total), (1, 0))
+
+    def test_a_store_outage_while_reporting_a_stop_is_made_up_later(self):
+        class Flaky(MemoryStore):
+            down = True
+
+            def stopped(self, session_id):
+                if self.down:
+                    raise StoreUnavailable("redis is down")
+                super().stopped(session_id)
+
+        store = Flaky()
+        pool, clock, rt = make(capacity=1, store=store)
+        broken = pool.try_acquire()
+        pool.release(broken, healthy=False)
+        self.assertEqual((pool.stats.store_errors, pool.state().stopping), (1, 1))
+        store.down = False
+        clock.advance(STOP_RETRY_S)
+        pool.housekeep()
+        self.assertEqual(rt.stopped, [broken.session_id] * 2)  # asked again: it is gone
+        self.assertEqual(pool.state().total, 0)
 
 
 class BackgroundQueue(unittest.TestCase):
@@ -590,16 +775,16 @@ class MemoryStoreStack(unittest.TestCase):
         store.release(old, 70)  # most recently used, but past its lifetime cutoff
         got = store.acquire("x", 80, 60, idle_cutoff=-1e9, age_cutoff=10)
         self.assertEqual(got.session_id, young.session_id)
-        self.assertEqual(store.pop_draining(-1e9, 10), old.session_id)
-        self.assertIsNone(store.pop_draining(-1e9, 10))
+        self.assertEqual(store.pop_draining(101, -1e9, 10), old.session_id)
+        self.assertIsNone(store.pop_draining(101, -1e9, 10))
 
     def test_drains_the_least_recently_used_idle_session(self):
         store = MemoryStore()
         a, b = store.register("a" * 33, "x", 0, 60, 5), store.register("b" * 33, "x", 0, 60, 5)
         store.release(a, 1)
         store.release(b, 2)
-        self.assertEqual(store.pop_draining(idle_cutoff=1.5, age_cutoff=-1e9), a.session_id)
-        self.assertIsNone(store.pop_draining(idle_cutoff=1.5, age_cutoff=-1e9))
+        self.assertEqual(store.pop_draining(4, idle_cutoff=1.5, age_cutoff=-1e9), a.session_id)
+        self.assertIsNone(store.pop_draining(4, idle_cutoff=1.5, age_cutoff=-1e9))
         self.assertEqual(store.acquire("x", 3, 60, 1.5, -1e9).session_id, b.session_id)
 
     def test_nothing_is_lent_when_the_newest_is_too_idle(self):
@@ -615,7 +800,7 @@ class MemoryStoreStack(unittest.TestCase):
         store.release(b, 2)
         (due,) = store.lease_due("k", 3, 60, -1e9, -1e9, due_cutoff=1.5, keep=2)
         self.assertEqual(due.session_id, a.session_id)
-        self.assertTrue(store.retire(b.session_id))
+        self.assertTrue(store.retire(b.session_id, 3))
         self.assertIsNone(store.acquire("x", 4, 60, -1e9, -1e9))
         store.release(due, 5)
         self.assertEqual(store.acquire("x", 6, 60, -1e9, -1e9).session_id, a.session_id)
@@ -641,7 +826,7 @@ class ForkedChild(unittest.TestCase):
         if pid == 0:
             ok = False
             try:
-                empty = pool.state().total == 0 and pool.snapshot()["pending_stops"] == 0
+                empty = pool.state().total == 0
                 empty = empty and pool.stats.created == 0  # it counts from zero too
                 leases = [pool.try_acquire() for _ in range(3)]
                 fresh = all(x and not x.reused and x.session_id != held.session_id for x in leases)
@@ -651,4 +836,5 @@ class ForkedChild(unittest.TestCase):
         _, status = os.waitpid(pid, 0)
         gate.set()
         self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+        self.assertTrue(pool.join(5))
         self.assertEqual(pool.state().total, 2)  # the parent keeps its own

@@ -1,6 +1,7 @@
 from .base import (
     FREE,
     LEASED,
+    STOPPING,
     Lease,
     PoolState,
     ReapResult,
@@ -14,6 +15,7 @@ from .memory import MemoryStore
 __all__ = [
     "FREE",
     "LEASED",
+    "STOPPING",
     "Lease",
     "MemoryStore",
     "PoolState",

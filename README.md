@@ -170,6 +170,7 @@ pool:
 | 等待的呼叫已達 `max_waiters` | 不等待，直接拋出 `PoolExhausted` 或改開 overflow session |
 | 快到 idle 逾時或最長存活時間 | 不借出，留給 runtime 回收 |
 | 借了沒還（持有者當掉） | 租約到期後的下一次借出時停掉這個 session，不再借給別人，因為原請求可能還在跑 |
+| 要停掉的 session 還沒停成功 | 它在 AWS 那邊還活著，所以繼續算在 `capacity` 內；每 30 秒重試一次，滿 idle 逾時後放棄，交給 runtime 自己回收 |
 | 過期的持有者回來歸還或續約 | 以 fencing token 拒絕 |
 | 重複使用的 session 回報冷啟動 | 計入 `false_warm`（假熱） |
 | Store 連不上 | 直接給一個新的 session ID，池不會變成單點故障 |

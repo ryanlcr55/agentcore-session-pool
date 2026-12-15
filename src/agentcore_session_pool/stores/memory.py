@@ -12,7 +12,16 @@ import threading
 from collections import deque
 
 from .._fork import reset_in_forked_child
-from .base import FREE, LEASED, Lease, PoolState, ReapResult, ReleaseResult, SessionRecord
+from .base import (
+    FREE,
+    LEASED,
+    STOPPING,
+    Lease,
+    PoolState,
+    ReapResult,
+    ReleaseResult,
+    SessionRecord,
+)
 
 _Entry = tuple[int, str]  # (token of the lease that ended, session id)
 
@@ -57,6 +66,14 @@ class MemoryStore:
         if r is None or r.state != FREE or r.token != token:
             return None
         return r
+
+    @staticmethod
+    def _stop_wanted(r: SessionRecord, now: float) -> None:
+        """Out of lending for good. The record stays, holding its slot, until stopped()."""
+        if r.state == LEASED:
+            r.last_used_at = now  # in use until now, as far as we know
+        r.state, r.owner = STOPPING, None
+        r.stop_tried_at = now  # whoever asked makes the first try
 
     def _compact(self) -> None:
         self._free = deque(e for e in self._free if self._live(*e) is not None)
@@ -106,25 +123,30 @@ class MemoryStore:
             if r is None:
                 return "stale"
             if retire or r.doomed:
-                del self._records[r.session_id]
+                self._stop_wanted(r, now)
                 return "retired"
             r.state, r.owner, r.last_used_at = FREE, None, now
             self._free.append((r.token, r.session_id))
             return "freed"
 
-    def retire(self, session_id: str) -> bool:
+    def retire(self, session_id: str, now: float) -> bool:
         with self._lock:
-            return self._records.pop(session_id, None) is not None
+            r = self._records.get(session_id)
+            if r is None or r.state == STOPPING:
+                return False
+            self._stop_wanted(r, now)
+            return True
 
-    def pop_draining(self, idle_cutoff: float, age_cutoff: float) -> str | None:
+    def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:
         """O(1): takes sessions found too old by acquire, then too-idle ones from the
         bottom of the stack. A too-old session still buried under lendable ones is
         found once borrowing reaches it, or leaves by idling out."""
         with self._lock:
             while self._aged:
                 sid, token = self._aged.popitem()
-                if self._live(token, sid) is not None:
-                    del self._records[sid]
+                r = self._live(token, sid)
+                if r is not None:
+                    self._stop_wanted(r, now)
                     return sid
             while self._free:  # the left end is the least recently used
                 token, sid = self._free[0]
@@ -133,9 +155,26 @@ class MemoryStore:
                     return None
                 self._free.popleft()
                 if r is not None:
-                    del self._records[sid]
+                    self._stop_wanted(r, now)
                     return sid
             return None
+
+    def stopped(self, session_id: str) -> None:
+        with self._lock:
+            r = self._records.get(session_id)
+            if r is not None and r.state == STOPPING:
+                del self._records[session_id]
+
+    def stops_due(self, now: float, retry_after_s: float) -> list[str]:
+        with self._lock:
+            due = [
+                r
+                for r in self._records.values()
+                if r.state == STOPPING and r.stop_tried_at + retry_after_s <= now
+            ]
+            for r in due:
+                r.stop_tried_at = now
+            return [r.session_id for r in due]
 
     def lease_due(
         self,
@@ -166,11 +205,13 @@ class MemoryStore:
         out = ReapResult()
         with self._lock:
             for r in list(self._records.values()):
-                if r.state == LEASED and r.lease_expires_at <= now:
-                    out.expired_leases.append(r.session_id)
-                    del self._records[r.session_id]
-                elif r.state == FREE and r.last_used_at + idle_timeout_s <= now:
-                    out.idle_gone.append(r.session_id)
+                if r.state == LEASED:
+                    if r.lease_expires_at <= now:
+                        out.expired_leases.append(r.session_id)
+                        self._stop_wanted(r, now)
+                elif r.last_used_at + idle_timeout_s <= now:  # idled out at the runtime
+                    gone = out.idle_gone if r.state == FREE else out.stops_abandoned
+                    gone.append(r.session_id)
                     del self._records[r.session_id]
             self._compact()
         return out
@@ -181,25 +222,27 @@ class MemoryStore:
             if r is not None:
                 r.created_at = now
 
-    def flush(self) -> list[str]:
+    def flush(self, now: float) -> list[str]:
         with self._lock:
-            free = [r.session_id for r in self._records.values() if r.state == FREE]
-            for sid in free:
-                del self._records[sid]
+            free = [r for r in self._records.values() if r.state == FREE]
+            for r in free:
+                self._stop_wanted(r, now)
             for r in self._records.values():
-                r.doomed = True
+                r.doomed = r.state == LEASED
             self._free.clear()
             self._aged.clear()
-            return free
+            return [r.session_id for r in free]
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         with self._lock:
-            free = draining = leased = 0
+            free = draining = leased = stopping = 0
             for r in self._records.values():
                 if r.state == LEASED:
                     leased += 1
+                elif r.state == STOPPING:
+                    stopping += 1
                 elif self._lendable(r, idle_cutoff, age_cutoff):
                     free += 1
                 else:
                     draining += 1
-            return PoolState(free, draining, leased)
+            return PoolState(free, draining, leased, stopping)
