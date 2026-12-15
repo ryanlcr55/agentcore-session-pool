@@ -12,6 +12,7 @@ import threading
 from collections import deque
 
 from .._fork import reset_in_forked_child
+from ..limits import Grant, Schedule
 from .base import (
     FREE,
     LEASED,
@@ -40,6 +41,7 @@ class MemoryStore:
         self._records: dict[str, SessionRecord] = {}
         self._free: deque[_Entry] = deque()  # right end = most recently returned
         self._aged: dict[str, int] = {}  # free but past their max lifetime: never lent again
+        self._new_sessions = Schedule()
         self._lock = threading.Lock()
 
     # -- helpers (call with the lock held) -----------------------------
@@ -232,6 +234,18 @@ class MemoryStore:
             self._free.clear()
             self._aged.clear()
             return [r.session_id for r in free]
+
+    def take_grant(self, now: float, interval_s: float, tolerance_s: float) -> Grant | None:
+        with self._lock:
+            return self._new_sessions.take(now, interval_s, tolerance_s)
+
+    def book_grant(self, now: float, interval_s: float, tolerance_s: float) -> Grant:
+        with self._lock:
+            return self._new_sessions.book(now, interval_s, tolerance_s)
+
+    def return_grant(self, grant: Grant) -> None:
+        with self._lock:
+            self._new_sessions.give_back(grant)
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         with self._lock:

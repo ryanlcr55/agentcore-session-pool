@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import threading
 
+from agentcore_session_pool.limits import Grant
+
 TTL = 30.0
 ROOM = 4  # capacity used by these tests
 ANY = float("-inf")  # a cutoff that rules nothing out
@@ -299,6 +301,89 @@ class StoreContract:
             self.add_free(name, used=used)
         self.assertEqual(self.due(due_cutoff=60, keep=1), [])  # "c" alone, and it is not due
         self.assertEqual(self.due(due_cutoff=60, keep=2), ["b"])  # "a" is left to idle out
+
+    # -- the rate of new sessions -----------------------------------------
+    def grant(self, now, every=0.1, at_once=1, book=False):
+        """Ask for a new-session grant: one per `every` seconds, `at_once` in a burst."""
+        ask = self.store.book_grant if book else self.store.take_grant
+        return ask(now, every, (at_once - 1) * every)
+
+    def test_grants_come_one_per_interval(self):
+        self.assertEqual(self.grant(100).wait, 0)
+        self.assertIsNone(self.grant(100))
+        self.assertIsNone(self.grant(100.09))
+        self.assertEqual(self.grant(100.1).wait, 0)
+
+    def test_a_burst_is_granted_at_once_then_the_rate_applies(self):
+        for rate, at_once in [(20, 5), (20, 20), (20, 25), (1000, 50)]:  # sums of floats
+            with self.subTest(rate=rate, at_once=at_once):
+                self.store = self.new_store()
+                took = [self.grant(7, 1 / rate, at_once) for _ in range(at_once + 3)]
+                self.assertEqual(sum(g is not None for g in took), at_once)
+
+    def test_unused_time_does_not_pile_up_beyond_the_burst(self):
+        self.assertIsNotNone(self.grant(0, at_once=3))
+        took = [self.grant(1000, at_once=3) for _ in range(6)]  # long idle since
+        self.assertEqual(sum(g is not None for g in took), 3)
+
+    def test_a_booked_grant_says_how_long_to_wait(self):
+        self.assertEqual(self.grant(50, book=True).wait, 0)  # one was free right away
+        self.assertAlmostEqual(self.grant(50, book=True).wait, 0.1)
+        self.assertAlmostEqual(self.grant(50, book=True).wait, 0.2)
+        self.assertIsNone(self.grant(50.25))  # all taken up to 50.3
+        self.assertEqual(self.grant(50.3).wait, 0)
+
+    def test_the_latest_grant_can_be_returned(self):
+        grant = self.grant(10)
+        self.assertIsNone(self.grant(10))
+        self.store.return_grant(grant)
+        self.assertIsNotNone(self.grant(10))
+
+    def test_an_earlier_grant_cannot_be_returned(self):
+        first = self.grant(10, book=True)
+        self.grant(10, book=True)  # someone booked after it
+        self.store.return_grant(first)  # its slot would be handed out twice
+        self.assertAlmostEqual(self.grant(10, book=True).wait, 0.2)
+
+    def test_a_return_sent_twice_frees_the_slot_once(self):
+        # A client that got no reply sends the return again. By then someone else may
+        # hold the slot it freed the first time.
+        grant = self.grant(10)
+        self.store.return_grant(grant)
+        self.assertIsNotNone(self.grant(10))  # another caller takes the freed slot
+        self.store.return_grant(grant)  # the retry
+        self.assertIsNone(self.grant(10))
+
+    def test_returning_a_grant_twice_does_not_return_the_one_before_it(self):
+        self.grant(10, book=True)
+        second = self.grant(10, book=True)  # waits 0.1
+        self.store.return_grant(second)
+        self.store.return_grant(second)
+        self.assertAlmostEqual(self.grant(10, book=True).wait, 0.1)
+
+    def test_a_grant_the_store_never_made_changes_nothing(self):
+        # Left over from before the store lost its data, or never from a store at all.
+        for stray in [Grant(0.0, 10.0**9), Grant(0.0, 10.0**9, seq=1)]:
+            self.store.return_grant(stray)
+        self.assertEqual(self.grant(10).wait, 0)
+
+    def test_grants_are_told_apart(self):
+        first = self.grant(10)
+        self.store.return_grant(first)
+        again = self.grant(10)  # the same slot, a different grant
+        self.assertEqual((again.slot, again.wait), (first.slot, first.wait))
+        self.assertNotEqual(again, first)
+
+    def test_concurrent_callers_share_one_burst(self):
+        won, lock = [], threading.Lock()
+
+        def take(i):
+            if self.grant(5, every=1, at_once=ROOM) is not None:
+                with lock:
+                    won.append(i)
+
+        self.run_together(take, 32)
+        self.assertEqual(len(won), ROOM)
 
     # -- many callers at once ---------------------------------------------
     def test_concurrent_registers_stop_at_capacity(self):

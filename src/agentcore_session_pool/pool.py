@@ -92,7 +92,14 @@ class SessionPool:
         self.owner = owner or f"pool-{uuid.uuid4().hex[:8]}"
         self.stats = Stats()
         p = config.pool
-        self._limiter = limiter(p.max_new_sessions_per_s, p.new_session_burst, self._elapsed)
+        if self._shared_store:
+            # The processes on this store keep the rate together, on its schedule and by
+            # the time its leases run on.
+            self._limiter = limiter(
+                p.max_new_sessions_per_s, p.new_session_burst, self.clock, shared=self.store
+            )
+        else:
+            self._limiter = limiter(p.max_new_sessions_per_s, p.new_session_burst, self._elapsed)
         self._background = Background(background_threads)
         self._last_housekeeping = self._elapsed()
         self._last_callback = -math.inf
@@ -114,6 +121,7 @@ class SessionPool:
         self._waiting = 0
         self._permits = 0  # releases not yet acted on by a waiter: one retry each
         self._booking: Grant | None = None  # the waiters' next new-session grant
+        self._booking_on_its_way = False  # a waiter is asking the limiter for it
         self._booking_due = 0.0  # time.monotonic() at which it may be used
         self._alarm_for: Grant | None = None  # the booking a parked waiter sleeps towards
         self._stops_lock = threading.Lock()
@@ -324,7 +332,7 @@ class SessionPool:
             lease = self.store.acquire(self.owner, now, p.lease_ttl_s, idle_cut, age_cut)
             if lease:
                 if grant:
-                    self._limiter.give_back(grant)
+                    self._give_back(grant)
                 self.stats.inc("reused")
                 return lease
             if grant is None:
@@ -338,12 +346,12 @@ class SessionPool:
             # The pool must never become a single point of failure: degrade to "no pool".
             self.stats.inc("store_errors")
             if grant:
-                self._limiter.give_back(grant)
+                self._give_back(grant)
             return self._unmanaged(now)
         if lease:
             self.stats.inc("created")
             return lease
-        self._limiter.give_back(grant)
+        self._give_back(grant)
         if count:
             self._saturated(idle_cut, age_cut)
         return _Blocked.FULL
@@ -371,10 +379,21 @@ class SessionPool:
         at a time spaces new sessions 1/rate apart with a single waiter waking for each,
         and an unused booking can always be handed back."""
         with self._cond:
-            if self._booking is None:
-                self._booking = self._limiter.reserve()
-                self._booking_due = time.monotonic() + self._booking.wait
-                self._cond.notify()  # a parked waiter keeps the alarm
+            if self._booking is not None or self._booking_on_its_way:
+                return
+            self._booking_on_its_way = True
+        grant: Grant | None = None
+        try:
+            grant = self._limiter.reserve()  # may be a store round trip: no lock held
+        except StoreUnavailable:  # no booking: the next attempt falls back by itself
+            self.stats.inc("store_errors")
+        finally:
+            with self._cond:
+                self._booking_on_its_way = False
+                if grant is not None:
+                    self._booking = grant
+                    self._booking_due = time.monotonic() + grant.wait
+                    self._cond.notify()  # a parked waiter keeps the alarm
 
     def _use_booking(self, grant: Grant) -> Lease | _Blocked:
         full = False
@@ -425,12 +444,29 @@ class SessionPool:
             return True
 
     def _leave_waiters(self) -> None:
+        unused: Grant | None = None
         with self._cond:
             self._waiting -= 1
             self._permits = min(self._permits, self._waiting)
             if self._waiting == 0 and self._booking is not None:
-                self._limiter.give_back(self._booking)  # nobody left to use it
-                self._booking = None
+                unused, self._booking = self._booking, None  # nobody left to use it
+                if not self._shared_store:
+                    # The limiter is in this process: return the slot before letting
+                    # go, so that whoever books next gets it rather than the one after.
+                    self._give_back(unused)
+                    unused = None
+        if unused is not None:
+            # A round trip to the store, so not under the lock. A caller who books
+            # meanwhile gets the next slot and this one lapses: slower, never faster.
+            self._give_back(unused)
+
+    def _give_back(self, grant: Grant) -> None:
+        """Return a grant that was not needed. Best effort: one a store can't take back
+        only leaves the limit a little stricter than configured."""
+        try:
+            self._limiter.give_back(grant)
+        except StoreUnavailable:
+            self.stats.inc("store_errors")
 
     def _exhausted(self, reason: str) -> Lease:
         if self.config.pool.on_exhausted == "overflow":
@@ -457,9 +493,13 @@ class SessionPool:
         if grant is None:
             self.stats.inc("rate_limited")
             return None
-        lease = self._register(now)
+        try:
+            lease = self._register(now)
+        except StoreUnavailable:
+            self._give_back(grant)
+            raise
         if lease is None:
-            self._limiter.give_back(grant)
+            self._give_back(grant)
         return lease
 
     def _unmanaged(self, now: float) -> Lease:

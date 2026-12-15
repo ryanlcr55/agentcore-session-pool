@@ -151,7 +151,7 @@ pool:
 | `pool.acquire_timeout_s` | 2.0 | 全部借出時，最多等多久 |
 | `pool.on_exhausted` | `error` | 等不到時：`error` 拋出 `PoolExhausted`；`overflow` 改開一個不受池管理的 session，用完即停掉 |
 | `pool.lease_ttl_s` | 120 | 租約長度，要大於最長的單次請求；串流請求期間用 `renew()` 續約 |
-| `pool.max_new_sessions_per_s` | 20 | 池每秒最多開幾個新 session。AgentCore 每個帳號每秒只能開 25 個，所有 endpoint 和 process 共用；額度用完時，呼叫端改等別人歸還，或等下一個名額。`null` 為不限制。overflow 與 store 連不上時開的 session 不受這個限制 |
+| `pool.max_new_sessions_per_s` | 20 | 池每秒最多開幾個新 session。AgentCore 每個帳號每秒只能開 25 個，所有 endpoint 和 process 共用；額度用完時，呼叫端改等別人歸還，或等下一個名額。`null` 為不限制。記憶體 store 是每個 process 各算各的；跨 process 共用的 store 則是所有 process 合計。overflow 與 store 連不上時開的 session 不受這個限制 |
 | `pool.new_session_burst` | 5 | 閒置一陣子後，最多可以連開幾個新 session，之後回到每秒上限。任一秒內最多開 `max_new_sessions_per_s + new_session_burst - 1` 個，預設值是 24 個 |
 | `pool.max_waiters` | 不限 | 同時等待的呼叫數上限，超過就立刻依 `on_exhausted` 處理；`0` 為完全不等待 |
 | `session.idle_timeout_s`、`max_lifetime_s` | `auto` | `auto` 會呼叫 `GetAgentRuntime` 讀取 runtime 的設定，兩邊不會不一致 |

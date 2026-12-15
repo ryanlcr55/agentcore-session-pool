@@ -13,15 +13,19 @@ reports it gone. Every process sharing the store therefore counts the same sessi
 and a stop its process never finished comes up again in stops_due for another to make.
 
 Optional attribute `shared` (default True): whether other processes use the
-same store. Waiting callers then poll it, since a release may happen elsewhere.
-A store only this process uses sets it to False and waiters just wait to be
-notified.
+same store. Waiting callers then poll it, since a release may happen elsewhere,
+and the rate of new sessions is kept on the store's schedule (take_grant and its
+companions), so that all of them stay under one rate together. A store only this
+process uses sets it to False: waiters just wait to be notified, and the pool
+keeps the rate by itself.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
+
+from ..limits import Grant
 
 FREE = "FREE"
 LEASED = "LEASED"
@@ -135,5 +139,24 @@ class SessionStore(Protocol):
 
     def flush(self, now: float) -> list[str]:
         """Every FREE session -> STOPPING (returned, to be stopped); doom leased ones."""
+
+    # The schedule of new sessions: one slot every interval_s, shared by every caller.
+    # limits.Schedule has the rules. Each grant carries a number of its own (seq), so
+    # that return_grant is safe to send twice.
+    #
+    # The schedule needs one clock. Callers on different machines hand in clocks that
+    # differ; a difference of d seconds lets d / interval_s extra sessions through. So
+    # a store that has a clock of its own (Redis: TIME) must go by it and ignore `now`.
+    def take_grant(self, now: float, interval_s: float, tolerance_s: float) -> Grant | None:
+        """Take the next slot if it may be used now, up to tolerance_s ahead of its
+        time; otherwise None, and nothing changes."""
+
+    def book_grant(self, now: float, interval_s: float, tolerance_s: float) -> Grant:
+        """Take the next slot whenever it is: the grant's wait says how long from now."""
+
+    def return_grant(self, grant: Grant) -> None:
+        """Hand an unused grant's slot back, if nothing has changed the schedule since
+        it was made. Otherwise it lapses: giving its slot out again would let two
+        callers share it. Sending the same return again changes nothing."""
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState: ...

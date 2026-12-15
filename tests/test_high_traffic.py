@@ -34,6 +34,16 @@ def limited(rate, burst=1):
     return {"max_new_sessions_per_s": rate, "new_session_burst": burst}
 
 
+def until(condition, timeout=10.0):
+    """Wait for something another thread is about to do, without guessing how long."""
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.002)
+    return True
+
+
 class SlowStore(MemoryStore):
     """A store whose every borrow costs a network round trip. Records how many
     borrows were in flight at once."""
@@ -712,6 +722,249 @@ class NewSessionRateLimit(unittest.TestCase):
                 from_dict(bad)
 
 
+class SharedStore(MemoryStore):
+    """Stands in for a store that other processes use too."""
+
+    shared = True
+
+
+class NewSessionRateAcrossPools(unittest.TestCase):
+    """Pools on one shared store stand for processes: together they keep one rate."""
+
+    def pools(self, store, capacity=10, **over):
+        clock = Clock()
+        first, _, _ = make(capacity=capacity, store=store, clock=clock, **over)
+        second, _, _ = make(capacity=capacity, store=store, clock=clock, **over)
+        return first, second, clock
+
+    def test_pools_on_a_shared_store_share_the_rate(self):
+        first, second, clock = self.pools(SharedStore(), pool=limited(10, burst=2))
+        self.assertIsNotNone(first.try_acquire())
+        self.assertIsNotNone(second.try_acquire())
+        self.assertIsNone(first.try_acquire())  # the burst of 2 is used up, by both
+        self.assertIsNone(second.try_acquire())
+        self.assertEqual((first.stats.rate_limited, second.stats.rate_limited), (1, 1))
+        clock.advance(0.1)
+        self.assertIsNotNone(second.try_acquire())
+        self.assertIsNone(first.try_acquire())
+
+    def test_pools_on_a_store_of_their_own_keep_a_rate_each(self):
+        first, second, _ = self.pools(MemoryStore(), pool=limited(10, burst=1))
+        self.assertIsNotNone(first.try_acquire())
+        self.assertIsNotNone(second.try_acquire())  # nothing says they are related
+
+    def test_a_grant_not_needed_goes_back_to_the_shared_schedule(self):
+        store = SharedStore()
+        first, second, clock = self.pools(store, capacity=1, pool=limited(10, burst=2))
+        self.assertIsNotNone(first.try_acquire())  # the one slot there is
+        self.assertIsNone(second.try_acquire())  # had a grant, found no slot for it
+        self.assertEqual(second.stats.saturated, 1)
+        self.assertIsNotNone(store.take_grant(clock.t, 0.1, 0.1))  # the burst's second
+
+    def test_an_outage_of_the_shared_schedule_degrades_to_a_fresh_session(self):
+        class NoGrants(SharedStore):
+            def take_grant(self, now, interval_s, tolerance_s):
+                raise StoreUnavailable("redis is down")
+
+        pool, _, _ = make(store=NoGrants(), pool=limited(10))
+        lease = pool.acquire()
+        self.assertFalse(lease.managed)
+        self.assertEqual(pool.stats.store_errors, 1)
+
+    def test_a_grant_that_cannot_be_returned_does_not_lose_the_session(self):
+        class NoReturns(SharedStore):
+            def return_grant(self, grant):
+                raise StoreUnavailable("redis is down")
+
+        pool, _, _ = make(capacity=1, store=NoReturns(), pool=limited(10))
+        pool.release(pool.try_acquire())
+        booked = pool._limiter.reserve()  # as a waiter whose booking came due
+        lease = pool._attempt(count=False, grant=booked)
+        self.assertTrue(lease.managed and lease.reused)
+        self.assertEqual(pool.stats.store_errors, 1)
+
+    def test_a_waiter_that_gives_up_is_not_failed_by_its_unreturnable_booking(self):
+        class NoReturns(SharedStore):
+            def return_grant(self, grant):
+                raise StoreUnavailable("redis is down")
+
+        pool, _, _ = make(store=NoReturns(), clock=REAL_TIME, pool=limited(1))
+        pool.acquire()
+        with self.assertRaises(PoolExhausted):  # and nothing else
+            pool.acquire(timeout=0.05)
+        self.assertEqual((pool.stats.store_errors, pool._booking), (1, None))
+
+    def test_a_booking_that_fails_is_made_again(self):
+        class FlakyBooking(SharedStore):
+            failures = 1
+
+            def book_grant(self, now, interval_s, tolerance_s):
+                if self.failures:
+                    self.failures -= 1
+                    raise StoreUnavailable("redis blinked")
+                return super().book_grant(now, interval_s, tolerance_s)
+
+        pool, _, _ = make(capacity=5, store=FlakyBooking(), clock=REAL_TIME, pool=limited(10))
+        pool.acquire()
+        lease = pool.acquire(timeout=2)
+        self.assertTrue(lease.managed and not lease.reused)
+        self.assertEqual(pool.stats.store_errors, 1)
+
+    def test_waiters_make_one_booking_between_them(self):
+        entered, gate, calls = threading.Event(), threading.Event(), []
+
+        class SlowBooking(SharedStore):
+            def book_grant(self, now, interval_s, tolerance_s):
+                calls.append("book")
+                entered.set()
+                gate.wait(5)
+                return super().book_grant(now, interval_s, tolerance_s)
+
+            def return_grant(self, grant):
+                calls.append("return")
+                super().return_grant(grant)
+
+        # A slot every 10 s: however slow the machine, the booking never comes due.
+        pool, _, _ = make(capacity=5, store=SlowBooking(), clock=REAL_TIME, pool=limited(0.1))
+        pool.acquire()
+
+        def give_up():
+            with contextlib.suppress(PoolExhausted):
+                pool.acquire(timeout=0.3)
+
+        waiters = [threading.Thread(target=give_up) for _ in range(3)]
+        waiters[0].start()
+        self.assertTrue(entered.wait(5))  # the first is asking the store
+        for w in waiters[1:]:
+            w.start()
+        self.assertTrue(until(lambda: pool.waiting == 3))  # the others wait with it
+        time.sleep(0.05)  # ... and would have booked by now, if they were going to
+        in_flight = list(calls)
+        gate.set()
+        for w in waiters:
+            w.join(5)
+        self.assertEqual(in_flight, ["book"])
+        self.assertEqual(calls, ["book", "return"])  # the last to leave hands it back
+        self.assertIsNone(pool._booking)
+
+    def test_pools_together_stay_under_the_rate_with_every_grant_accounted_for(self):
+        rate, burst, sessions = 50, 2, 20
+        taken, returned, lock = [], [], threading.Lock()
+
+        class Counting(SharedStore):
+            def take_grant(self, *a):
+                grant = super().take_grant(*a)
+                if grant is not None:
+                    taken.append(grant)
+                return grant
+
+            def book_grant(self, *a):
+                grant = super().book_grant(*a)
+                taken.append(grant)
+                return grant
+
+            def return_grant(self, grant):
+                returned.append(grant)
+                super().return_grant(grant)
+
+        store, done = Counting(), []
+        pools = [
+            make(capacity=sessions, store=store, clock=REAL_TIME, pool=limited(rate, burst))[0]
+            for _ in range(2)
+        ]
+
+        def borrow(i):
+            lease = pools[i % 2].acquire(timeout=5)  # held: every borrower needs a new one
+            with lock:
+                done.append((time.monotonic(), lease))
+
+        started = time.monotonic()
+        threads = [threading.Thread(target=borrow, args=(i,)) for i in range(sessions)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual(len(done), sessions)
+        self.assertTrue(all(lease.managed and not lease.reused for _, lease in done))
+        # Each pool by itself would have been allowed the rate: twice as fast together.
+        last = max(at for at, _ in done)
+        self.assertGreaterEqual(last - started, (sessions - burst) / rate - 0.005)
+        self.assertEqual(len(taken) - len(returned), sessions)
+        kept = [grant.slot for grant in taken if grant not in returned]
+        self.assertEqual(len(set(kept)), sessions)  # no slot started two sessions
+
+    def test_booking_ahead_does_not_hold_up_releases(self):
+        entered, gate = threading.Event(), threading.Event()
+
+        class SlowBooking(SharedStore):
+            def book_grant(self, now, interval_s, tolerance_s):
+                entered.set()
+                gate.wait(5)  # a store round trip that takes its time
+                return super().book_grant(now, interval_s, tolerance_s)
+
+        pool, _, _ = make(capacity=5, store=SlowBooking(), clock=REAL_TIME, pool=limited(1))
+        held, got = pool.acquire(), []
+        waiter = threading.Thread(target=lambda: got.append(pool.acquire(timeout=5)))
+        waiter.start()
+        self.assertTrue(entered.wait(2))  # the waiter is booking its turn
+        releasing = threading.Thread(target=pool.release, args=(held,))
+        releasing.start()
+        releasing.join(1)
+        stuck = releasing.is_alive()
+        gate.set()
+        waiter.join(5)
+        releasing.join(5)
+        self.assertFalse(stuck)
+        self.assertEqual([(g.session_id, g.reused) for g in got], [(held.session_id, True)])
+        self.assertIsNone(pool._booking)  # not needed after all: handed back
+
+
+class LastWaiterLeaving(unittest.TestCase):
+    def test_its_booking_is_back_before_the_next_caller_books(self):
+        # Returned any later, the slot lapses and the next caller waits an interval more.
+        pool, _, _ = make(capacity=5, clock=REAL_TIME, pool=limited(0.1))
+        held = pool.acquire()  # the next new session is 10 s away
+        booked, returning, go, asked = [], threading.Event(), threading.Event(), threading.Event()
+        limiter = pool._limiter
+        reserve, give_back, try_take = limiter.reserve, limiter.give_back, limiter.try_take
+
+        def slow_give_back(grant):
+            if not returning.is_set():
+                returning.set()
+                go.wait(10)
+            give_back(grant)
+
+        def recording_reserve():
+            booked.append(reserve())
+            return booked[-1]
+
+        def noting_try_take():
+            if returning.is_set():
+                asked.set()  # the arriving caller has found the rate limit in its way
+            return try_take()
+
+        limiter.give_back, limiter.reserve = slow_give_back, recording_reserve
+        limiter.try_take = noting_try_take
+
+        def give_up():
+            with contextlib.suppress(PoolExhausted):
+                pool.acquire(timeout=0.2)
+
+        leaving = threading.Thread(target=give_up)
+        leaving.start()
+        self.assertTrue(returning.wait(10))  # it is handing its booking back
+        arriving = threading.Thread(target=lambda: pool.release(pool.acquire(timeout=30)))
+        arriving.start()
+        self.assertTrue(asked.wait(10))
+        time.sleep(0.05)  # room to book too early, if nothing stops it
+        go.set()
+        self.assertTrue(until(lambda: len(booked) == 2))
+        pool.release(held)  # lets the arriving caller finish without the 10 s wait
+        leaving.join(10)
+        arriving.join(10)
+        self.assertEqual(booked[1].slot, booked[0].slot)
+
+
 class RateLimiterTurns(unittest.TestCase):
     def test_burst_then_one_turn_per_interval(self):
         limiter = RateLimiter(rate=10, clock=Clock(0), burst=2)
@@ -741,6 +994,14 @@ class RateLimiterTurns(unittest.TestCase):
         self.assertAlmostEqual(limiter.reserve().wait, 1)  # someone books the next slot
         limiter.give_back(first)  # returning it would let two callers share second 1
         self.assertAlmostEqual(limiter.reserve().wait, 2)
+
+    def test_a_grant_is_given_back_only_once(self):
+        limiter = RateLimiter(rate=1, clock=Clock(0))
+        grant = limiter.try_take()
+        limiter.give_back(grant)
+        self.assertIsNotNone(limiter.try_take())  # someone else has its slot now
+        limiter.give_back(grant)
+        self.assertIsNone(limiter.try_take())
 
     def test_unused_capacity_does_not_pile_up(self):
         clock = Clock(0)

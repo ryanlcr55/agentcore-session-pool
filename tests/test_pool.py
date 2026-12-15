@@ -368,6 +368,18 @@ class Resilience(unittest.TestCase):
         pool.release(lease)
         self.assertEqual(rt.stopped, [lease.session_id])
 
+    def test_a_keep_warm_session_that_cannot_be_registered_returns_its_grant(self):
+        class NoRegister(MemoryStore):
+            def register(self, *a, **k):
+                raise StoreUnavailable("redis is down")
+
+        pool, clock, _ = make(
+            store=NoRegister(), pool={"max_new_sessions_per_s": 1, "new_session_burst": 1}
+        )
+        with self.assertRaises(StoreUnavailable):  # the keeper logs it and carries on
+            pool._new_session(clock())
+        self.assertIsNotNone(pool._limiter.try_take())
+
     def test_store_outage_does_not_fail_a_release_that_reports_cold(self):
         class Flaky(MemoryStore):
             down = False
