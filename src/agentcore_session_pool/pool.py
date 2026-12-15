@@ -522,7 +522,11 @@ class SessionPool:
             if 0 <= now - self._last_callback < SATURATED_CALLBACK_EVERY_S:
                 return
             self._last_callback = now
-        st = self.store.snapshot(idle_cut, age_cut)
+        try:
+            st = self.store.snapshot(idle_cut, age_cut)
+        except StoreUnavailable:  # nothing to tell the hooks; the caller is still answered
+            self.stats.inc("store_errors")
+            return
         for cb in list(self._saturated_cbs):
             try:
                 cb(st)

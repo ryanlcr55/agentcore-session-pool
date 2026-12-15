@@ -432,6 +432,18 @@ class Resilience(unittest.TestCase):
         pool.release(lease)
         self.assertEqual(rt.stopped, [lease.session_id])
 
+    def test_store_outage_does_not_fail_a_caller_who_found_the_pool_full(self):
+        class NoSnapshot(MemoryStore):
+            def snapshot(self, idle_cutoff, age_cutoff):
+                raise StoreUnavailable("redis is down")
+
+        pool, _, _ = make(capacity=1, store=NoSnapshot())
+        alerts = []
+        pool.on_saturated(alerts.append)
+        pool.try_acquire()
+        self.assertIsNone(pool.try_acquire())  # full, and the alert cannot be built
+        self.assertEqual((pool.stats.saturated, pool.stats.store_errors, alerts), (1, 1, []))
+
     def test_a_keep_warm_session_that_cannot_be_registered_returns_its_grant(self):
         class NoRegister(MemoryStore):
             def register(self, *a, **k):
