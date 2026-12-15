@@ -1,0 +1,79 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentcore-session-pool"
+dynamic = ["version"]
+description = "Pool Amazon Bedrock AgentCore Runtime sessions like database connections: no cold starts, no idle sessions eating the account quota. Stateless agents only."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "PyYAML>=6",
+    "tzdata; sys_platform == 'win32'",   # zoneinfo has no system time zone database on Windows
+]
+keywords = ["aws", "bedrock", "agentcore", "session", "pool", "cold-start"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.optional-dependencies]
+aws = ["boto3>=1.40"]
+dev = [
+    "boto3>=1.40",
+    "build>=1.2",
+    "mypy==2.4.*",   # pinned: new releases add checks and would fail CI without a code change
+    "pytest>=8",
+    "pytest-cov>=5",
+    "ruff==0.17.*",  # pinned for the same reason (new rules, format style changes)
+    "twine>=6",
+    "types-PyYAML",
+]
+
+[tool.hatch.version]
+path = "src/agentcore_session_pool/__init__.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/config.example.yaml", "/README.md"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentcore_session_pool"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers"]
+
+[tool.coverage.run]
+source = ["agentcore_session_pool"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+strict = true
+
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*"]
+ignore_missing_imports = true

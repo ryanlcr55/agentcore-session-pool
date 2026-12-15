@@ -1,0 +1,31 @@
+# Session pool for a STATELESS agent on AgentCore Runtime.
+# Successive borrowers share one microVM, so the agent must keep nothing per user.
+
+runtime:
+  arn: arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my-agent
+  qualifier: DEFAULT
+  region: us-west-2
+
+pool:
+  capacity: 100            # most sessions this pool will hold at once. Keep it below the
+                           # account's active-session quota minus what other agents use.
+  acquire_timeout_s: 2.0   # when everything is lent out, wait this long for a return
+  on_exhausted: error      # error = raise PoolExhausted; overflow = start an untracked session
+  lease_ttl_s: 120         # must exceed your longest request; renew() during streaming
+
+session:
+  idle_timeout_s: auto     # auto = read from the runtime, so the two can never disagree
+  max_lifetime_s: auto
+  safety_margin_s: 60      # don't lend a session this close to its idle expiry
+  lifetime_margin_s: 600   # don't lend a session this close to its max lifetime
+  on_retire: expire        # expire = let the runtime reclaim it; stop = StopRuntimeSession now
+
+keep_warm:                 # the only part that costs extra: it keeps sessions alive on purpose
+  min_free: 0              # 0 = off. N = always keep N spare sessions lendable.
+  lead_s: 60
+  timezone: Asia/Taipei
+  schedule:                # raise the floor ahead of a known peak
+    - start: "11:55"
+      duration_s: 5400
+      min_free: 20
+      days: [mon, tue, wed, thu, fri]
