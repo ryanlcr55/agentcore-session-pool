@@ -48,10 +48,13 @@ class BotoRuntime:
             agentRuntimeArn=self.arn,
             qualifier=self.qualifier,
             runtimeSessionId=session_id,
+            contentType="application/json",
+            accept="application/json",
             payload=json.dumps({"action": "ping"}).encode(),
         )
-        body = json.loads(resp["response"].read() or b"{}")
-        return bool(body.get("cold_start", False))
+        # Only a real true: taking "false" or 1 for a cold start would restart the
+        # session's age in the store, and it could be lent past its maximum lifetime.
+        return _reply(resp["response"].read()).get("cold_start") is True
 
     def stop(self, session_id: str) -> None:
         already_gone = self._data.exceptions.ResourceNotFoundException
@@ -61,3 +64,20 @@ class BotoRuntime:
                 qualifier=self.qualifier,
                 runtimeSessionId=session_id,
             )
+
+
+def _reply(raw: bytes) -> dict[str, object]:
+    """The agent's reply as a dict; {} if it is not one. Reads plain JSON, an event
+    stream (the last event counts) and JSON encoded twice. Never raises: the call got
+    through, so the session is alive whatever its reply looks like."""
+    text = raw.decode("utf-8", "replace").strip()
+    if text.startswith("data:"):
+        events = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")]
+        text = events[-1]
+    try:
+        body = json.loads(text)
+        if isinstance(body, str):  # some handlers encode their reply twice
+            body = json.loads(body)
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to parse
+        return {}
+    return body if isinstance(body, dict) else {}

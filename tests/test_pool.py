@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import json
 import os
 import tempfile
 import threading
@@ -353,6 +355,68 @@ class BotoStop(unittest.TestCase):
         rt, _ = self.runtime(OSError("network"))
         with self.assertRaises(OSError):
             rt.stop("s" * 33)
+
+
+class BotoPing(unittest.TestCase):
+    """BotoRuntime.ping against a stand-in client. A ping that raises makes the keeper
+    retire the session, so a reply it cannot read must not raise."""
+
+    def ping(self, raw):
+        calls = []
+
+        class Client:
+            def invoke_agent_runtime(self, **kwargs):
+                calls.append(kwargs)
+                return {"response": io.BytesIO(raw)}
+
+        rt = BotoRuntime.__new__(BotoRuntime)  # skip __init__: it builds real clients
+        rt.arn, rt.qualifier, rt._data = "arn", "DEFAULT", Client()
+        return rt.ping("s" * 33), calls
+
+    def test_ping_asks_for_json_and_names_the_session(self):
+        _, calls = self.ping(b"{}")
+        self.assertEqual(
+            calls,
+            [
+                {
+                    "agentRuntimeArn": "arn",
+                    "qualifier": "DEFAULT",
+                    "runtimeSessionId": "s" * 33,
+                    "contentType": "application/json",
+                    "accept": "application/json",
+                    "payload": b'{"action": "ping"}',
+                }
+            ],
+        )
+
+    def test_reply_says_whether_it_was_a_cold_start(self):
+        replies = {
+            "plain JSON, cold": (b'{"cold_start": true}', True),
+            "plain JSON, warm": (b'{"cold_start": false, "vm_id": "ab"}', False),
+            "event stream: the last event counts": (
+                b'data: {"progress": 1}\n\ndata: {"cold_start": true}\n\n',
+                True,
+            ),
+            "JSON encoded twice": (json.dumps(json.dumps({"cold_start": True})).encode(), True),
+        }
+        for shape, (raw, cold) in replies.items():
+            with self.subTest(shape):
+                self.assertIs(self.ping(raw)[0], cold)
+
+    def test_a_reply_it_cannot_read_counts_as_warm(self):
+        # The call got through, so the session is alive and its idle timer restarted.
+        nested = b"[" * 100_000 + b"]" * 100_000  # too deep for the JSON parser
+        for raw in [b"", b"pong", b"[1, 2]", b"data: not json\n\n", b'{"ok": true}', nested]:
+            with self.subTest(raw=raw[:20]):
+                self.assertIs(self.ping(raw)[0], False)
+        self.assertIs(self.ping(b"\xff\xfe")[0], False)
+
+    def test_only_a_true_flag_counts_as_a_cold_start(self):
+        # Taking "false" or 0 for a cold start would restart the session's age, and it
+        # could then be lent past its real maximum lifetime.
+        for flag in ['"false"', '"true"', "1", "0", "null", "{}"]:
+            with self.subTest(flag=flag):
+                self.assertIs(self.ping(b'{"cold_start": ' + flag.encode() + b"}")[0], False)
 
 
 class Resilience(unittest.TestCase):
