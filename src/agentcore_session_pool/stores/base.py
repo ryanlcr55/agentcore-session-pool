@@ -103,7 +103,7 @@ class SessionStore(Protocol):
         """Drop expired leases and sessions the runtime has already reclaimed."""
 
     def mark_recreated(self, session_id: str, now: float) -> None:
-        """The session turned out to be on a new microVM: restart its age."""
+        """The session's holder found it on a new microVM: restart its age."""
 
     def flush(self) -> list[str]:
         """Remove every FREE session (returned, to be stopped); doom leased ones."""
