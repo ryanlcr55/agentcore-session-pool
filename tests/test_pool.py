@@ -14,51 +14,12 @@ from agentcore_session_pool import (
     Keeper,
     MemoryStore,
     PoolExhausted,
-    SessionPool,
     StoreUnavailable,
     from_dict,
     load_config,
 )
 from agentcore_session_pool.agent import _WarmGuard
-
-IDLE, LIFE = 900.0, 28800.0
-
-
-class Clock:
-    def __init__(self, t=1_000_000.0):
-        self.t = t
-
-    def __call__(self):
-        return self.t
-
-    def advance(self, dt):
-        self.t += dt
-
-
-class FakeRuntime:
-    def __init__(self, idle=IDLE, life=LIFE):
-        self.idle, self.life = idle, life
-        self.stopped, self.pinged = [], []
-        self.ping_cold = False
-
-    def get_lifecycle(self):
-        return self.idle, self.life
-
-    def ping(self, session_id):
-        self.pinged.append(session_id)
-        return self.ping_cold
-
-    def stop(self, session_id):
-        self.stopped.append(session_id)
-
-
-def make(capacity=3, clock=None, runtime=None, store=None, **over):
-    d = {"pool": {"capacity": capacity, "acquire_timeout_s": 0.2, "lease_ttl_s": 120}}
-    for section, values in over.items():
-        d.setdefault(section, {}).update(values)
-    clock = clock or Clock()
-    runtime = runtime or FakeRuntime()
-    return SessionPool(from_dict(d), runtime, store=store, clock=clock), clock, runtime
+from support import IDLE, LIFE, Clock, FakeRuntime, make
 
 
 class BorrowReturn(unittest.TestCase):
@@ -404,7 +365,7 @@ class Resilience(unittest.TestCase):
         worker.join(1)
         self.assertTrue(alive)
         self.assertGreaterEqual(store.reaps, 3)
-        self.assertEqual(pool.stats.keeper_errors, 1)
+        self.assertEqual(pool.stats.housekeeping_errors, 1)
 
     def test_custom_store_is_used_even_when_falsy(self):
         class Sized(MemoryStore):
@@ -434,9 +395,27 @@ class ConfigFile(unittest.TestCase):
             {"keep_warm": {"schedule": [{"start": "25:00", "duration_s": 60, "min_free": 1}]}},
             {"keep_warm": {"schedule": [{"start": "noon", "duration_s": 60, "min_free": 1}]}},
             {"keep_warm": {"schedule": [{"start": "11:55", "duration_s": 0, "min_free": 1}]}},
+            # Wrong types: a quoted number, a bool, a list where a mapping belongs.
+            {"pool": {"capacity": "100"}},
+            {"pool": {"acquire_timeout_s": True}},
+            {"pool": {"capacity": 2.5}},
+            {"session": {"safety_margin_s": "60"}},
+            {"runtime": {"region": 1}},
+            {"keep_warm": {"schedule": [{"start": "11:55", "duration_s": 60, "min_free": "4"}]}},
+            {
+                "keep_warm": {
+                    "schedule": [{"start": "11:55", "duration_s": 60, "min_free": 1, "days": "mon"}]
+                }
+            },
+            {"keep_warm": {"schedule": {"start": "11:55"}}},
+            {"pool": [1, 2]},
         ):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 from_dict(bad)
+
+    def test_numbers_may_be_written_as_ints(self):
+        cfg = from_dict({"pool": {"acquire_timeout_s": 2, "max_new_sessions_per_s": 5}})
+        self.assertEqual(cfg.pool.acquire_timeout_s, 2)
 
     def test_margin_must_fit_inside_runtime_timeout(self):
         with self.assertRaises(ConfigError):

@@ -18,8 +18,8 @@ class RuntimeClient(Protocol):
 
 
 class BotoRuntime:
-    """Adapter for a real runtime. NOT exercised by this PoC (everything here runs
-    against sim.SimRuntime); verify against a real runtime before relying on it.
+    """Adapter for a real runtime. Not yet run against a real runtime: verify it in a
+    test environment before relying on it.
 
     The agent must answer {"action": "ping"} without calling a model and include
     {"cold_start": bool} in the reply -- see agentcore_session_pool.agent.warm_guard.

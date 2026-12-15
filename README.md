@@ -56,13 +56,17 @@ pip install agentcore-session-pool          # 只裝核心（依賴 PyYAML），
 import json
 
 import boto3
-from agentcore_session_pool import BotoRuntime, Keeper, SessionPool, load_config
+from agentcore_session_pool import BotoRuntime, SessionPool, load_config
+from botocore.config import Config
 
 cfg = load_config("config.yaml")
 pool = SessionPool(cfg, BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier))
-Keeper(pool).start()  # 背景執行緒：收回逾時的租約；有設定保溫時負責保溫
 
-client = boto3.client("bedrock-agentcore", region_name=cfg.runtime.region)
+client = boto3.client(
+    "bedrock-agentcore",
+    region_name=cfg.runtime.region,
+    config=Config(max_pool_connections=64),  # 預設只有 10 條連線，要不小於同時的請求數
+)
 
 
 def ask(prompt: str) -> dict:
@@ -80,18 +84,35 @@ def ask(prompt: str) -> dict:
 
 區塊內拋出例外時，這個 session 會被視為狀態不明，不會再借給別人。
 
+不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還。
+
 其他操作：
 
 ```python
-# 池滿、有人在等時通知
+# 池滿、有人在等時通知（最多每秒一次）
 pool.on_saturated(lambda state: alert(state))
 
-# 部署新版 runtime 後呼叫：現有的 session 不再借出
+# 部署新版 runtime 後呼叫：現有的 session 不再借出，並等它們停掉（最多 30 秒）
 pool.flush()
 
-# 指標：reuse_rate、false_warm、saturation 等
+# 指標：reuse_rate、false_warm、saturation、rate_limited 等
 pool.snapshot()
+
+# 程式結束前：等背景的 StopRuntimeSession 做完
+pool.join(timeout=10)
 ```
+
+### 保溫（選用）
+
+流量稀疏、或已知尖峰快到時，可以用 `keep_warm` 讓幾個 session 一直活著。這需要一個定時執行的 `Keeper`，因為沒有流量時池不會被呼叫：
+
+```python
+from agentcore_session_pool import Keeper
+
+Keeper(pool).start()  # 背景執行緒，每 5 秒 ping 快逾時的 session、補足 min_free
+```
+
+沒開保溫時不需要 `Keeper`。
 
 ### Agent 端
 
@@ -104,7 +125,7 @@ from agentcore_session_pool.agent import warm_guard
 @app.entrypoint
 def invoke(payload):
     cold = warm_guard.first_call()
-    if payload.get("action") == "ping":  # Keeper 保溫用的 ping：不要呼叫模型
+    if payload.get("action") == "ping":  # 只有開了保溫才會收到：不要呼叫模型
         return {"ok": True, "cold_start": cold}
     result = run_agent(payload["prompt"])
     return {**result, "cold_start": cold}
@@ -126,10 +147,13 @@ pool:
 
 | 設定 | 預設 | 說明 |
 | --- | --- | --- |
-| `pool.capacity` | 100 | 池最多同時持有的 session 數。這是上限，不是常駐數量：實際存活數會隨流量在 0 到 `capacity` 之間浮動 |
+| `pool.capacity` | 100 | 池最多同時持有的 session 數，正在停止、還沒停完的也算在內。這是上限，不是常駐數量：實際存活數會隨流量在 0 到 `capacity` 之間浮動 |
 | `pool.acquire_timeout_s` | 2.0 | 全部借出時，最多等多久 |
 | `pool.on_exhausted` | `error` | 等不到時：`error` 拋出 `PoolExhausted`；`overflow` 改開一個不受池管理的 session，用完即停掉 |
 | `pool.lease_ttl_s` | 120 | 租約長度，要大於最長的單次請求；串流請求期間用 `renew()` 續約 |
+| `pool.max_new_sessions_per_s` | 20 | 池每秒最多開幾個新 session。AgentCore 每個帳號每秒只能開 25 個，所有 endpoint 和 process 共用；額度用完時，呼叫端改等別人歸還，或等下一個名額。`null` 為不限制。overflow 與 store 連不上時開的 session 不受這個限制 |
+| `pool.new_session_burst` | 5 | 閒置一陣子後，最多可以連開幾個新 session，之後回到每秒上限。任一秒內最多開 `max_new_sessions_per_s + new_session_burst - 1` 個，預設值是 24 個 |
+| `pool.max_waiters` | 不限 | 同時等待的呼叫數上限，超過就立刻依 `on_exhausted` 處理；`0` 為完全不等待 |
 | `session.idle_timeout_s`、`max_lifetime_s` | `auto` | `auto` 會呼叫 `GetAgentRuntime` 讀取 runtime 的設定，兩邊不會不一致 |
 | `session.safety_margin_s` | 60 | 離 idle 逾時不到這個秒數的 session 不借出 |
 | `session.lifetime_margin_s` | 600 | 離最長存活時間不到這個秒數的 session 不借出 |
@@ -141,9 +165,11 @@ pool:
 | --- | --- |
 | 有可借的 session | 借出最近歸還的那個（LIFO） |
 | 沒有可借的，未達 `capacity` | 開一個新的（這次會冷啟動，之後就能重複使用） |
+| 沒有可借的，新 session 的額度用完 | 等待歸還，或等下一個名額，最多 `acquire_timeout_s` 秒 |
 | 沒有可借的，已達 `capacity` | 等待歸還，最多 `acquire_timeout_s` 秒；逾時就拋出 `PoolExhausted` 或改開 overflow session |
+| 等待的呼叫已達 `max_waiters` | 不等待，直接拋出 `PoolExhausted` 或改開 overflow session |
 | 快到 idle 逾時或最長存活時間 | 不借出，留給 runtime 回收 |
-| 借了沒還（持有者當掉） | 租約到期後停掉這個 session，不再借給別人，因為原請求可能還在跑 |
+| 借了沒還（持有者當掉） | 租約到期後的下一次借出時停掉這個 session，不再借給別人，因為原請求可能還在跑 |
 | 過期的持有者回來歸還或續約 | 以 fencing token 拒絕 |
 | 重複使用的 session 回報冷啟動 | 計入 `false_warm`（假熱） |
 | Store 連不上 | 直接給一個新的 session ID，池不會變成單點故障 |
@@ -154,9 +180,10 @@ pool:
 
 這是 0.1 版（Alpha），請先在非正式環境評估。
 
-- **只有記憶體 store。** 每個 process 有自己的池，`capacity` 也是每個 process 各自計算，所有 instance 加起來要低於帳號名額。跨 instance 共用的 Redis／DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。
+- **只有記憶體 store。** 每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算：所有 instance 加起來，session 數要低於帳號名額，每秒新 session 數要低於 25。跨 instance 共用的 Redis／DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。在 AWS Lambda 上，每個執行環境一次只處理一個請求，所以各自的池最多只有 1 個 session，要等共用的 store 才能發揮完整效果。
+- **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
+- **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **`BotoRuntime` 還沒對真實的 runtime 執行過。** 上面的實測用的是介面相同、已經驗證過的另一份實作，之後會合併進套件。
-- **新 session 的建立速率沒有限制。** AgentCore 整個帳號每秒只能開 25 個新 session，流量突然暴增時，池開新 session 的速度可能超過這個上限。
 - **還沒驗證**：同一個 session 能不能先後被不同的使用者身分（JWT、`runtimeUserId`）呼叫。對啟用使用者層級授權的 runtime，這決定了能不能使用。
 - 還沒有 async API，也還沒有 CloudWatch EMF、OpenTelemetry 的指標輸出。
 

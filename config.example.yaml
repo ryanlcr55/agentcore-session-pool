@@ -12,6 +12,14 @@ pool:
   acquire_timeout_s: 2.0   # when everything is lent out, wait this long for a return
   on_exhausted: error      # error = raise PoolExhausted; overflow = start an untracked session
   lease_ttl_s: 120         # must exceed your longest request; renew() during streaming
+  max_new_sessions_per_s: 20  # AgentCore starts at most 25 new sessions/s per account, shared
+                           # by every endpoint and process: with N processes, use 25 / N or less.
+                           # When used up, callers wait for a returned session or the next
+                           # slot. null = no limit.
+  new_session_burst: 5     # after a quiet spell this many may start back to back. At most
+                           # max_new_sessions_per_s + new_session_burst - 1 start in any second.
+  max_waiters: null        # callers allowed to wait at once; null = any, 0 = never wait
+  housekeeping_interval_s: 5  # borrowing takes back expired leases this often; no keeper needed
 
 session:
   idle_timeout_s: auto     # auto = read from the runtime, so the two can never disagree
@@ -20,7 +28,8 @@ session:
   lifetime_margin_s: 600   # don't lend a session this close to its max lifetime
   on_retire: expire        # expire = let the runtime reclaim it; stop = StopRuntimeSession now
 
-keep_warm:                 # the only part that costs extra: it keeps sessions alive on purpose
+keep_warm:                 # the only part that costs extra: it keeps sessions alive on purpose.
+                           # Needs a Keeper running (Keeper(pool).start()).
   min_free: 0              # 0 = off. N = always keep N spare sessions lendable.
   lead_s: 60
   timezone: Asia/Taipei

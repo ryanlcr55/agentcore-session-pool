@@ -3,6 +3,11 @@
 A store owns the truth about which session is lent to whom. The pool never
 reads-then-writes across two calls, so a Redis or DynamoDB implementation only
 has to make each method atomic (Lua script / conditional update).
+
+Optional attribute `shared` (default True): whether other processes use the
+same store. Waiting callers then poll it, since a release may happen elsewhere.
+A store only this process uses sets it to False and waiters just wait to be
+notified.
 """
 
 from __future__ import annotations

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
+import types
+import typing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -29,6 +32,14 @@ class PoolConfig:
     acquire_timeout_s: float = 2.0
     on_exhausted: str = "error"  # error | overflow
     lease_ttl_s: float = 120.0  # must exceed the longest single request
+    # AgentCore starts at most 25 new sessions/s per account, across every endpoint and
+    # process. Stay under it; with several processes, divide. None = no limit.
+    max_new_sessions_per_s: float | None = 20.0
+    # How many of those may start back to back after a quiet spell. At most
+    # rate + burst - 1 start in any one second: 24 with the defaults.
+    new_session_burst: int = 5
+    max_waiters: int | None = None  # callers allowed to wait at once; None = any, 0 = never wait
+    housekeeping_interval_s: float = 5.0  # borrowing takes back expired leases this often
 
 
 @dataclass
@@ -81,6 +92,7 @@ class Config:
     keep_warm: KeepWarmConfig = field(default_factory=KeepWarmConfig)
 
     def validate(self) -> Config:
+        _check_types(self, "")
         p, s, k = self.pool, self.session, self.keep_warm
         if p.capacity < 1:
             raise ConfigError("pool.capacity must be >= 1")
@@ -90,6 +102,14 @@ class Config:
             raise ConfigError("session.on_retire must be 'expire' or 'stop'")
         if p.lease_ttl_s <= 0 or p.acquire_timeout_s < 0:
             raise ConfigError("pool.lease_ttl_s must be > 0 and acquire_timeout_s >= 0")
+        if p.max_new_sessions_per_s is not None and p.max_new_sessions_per_s <= 0:
+            raise ConfigError("pool.max_new_sessions_per_s must be > 0, or null for no limit")
+        if p.new_session_burst < 1:
+            raise ConfigError("pool.new_session_burst must be >= 1")
+        if p.max_waiters is not None and p.max_waiters < 0:
+            raise ConfigError("pool.max_waiters must be >= 0, or null for no limit")
+        if p.housekeeping_interval_s <= 0:
+            raise ConfigError("pool.housekeeping_interval_s must be > 0")
         if k.min_free < 0 or any(w.min_free < 0 for w in k.schedule):
             raise ConfigError("keep_warm.min_free must be >= 0")
         if max([k.min_free] + [w.min_free for w in k.schedule]) > p.capacity:
@@ -126,25 +146,70 @@ def _is_hhmm(value: object) -> bool:
     return m is not None and int(m[1]) < 24 and int(m[2]) < 60
 
 
-def _auto(v: float | str | None) -> float | None:
-    return None if v in (None, "auto") else float(v)
+def _type_ok(value: object, hint: Any) -> bool:
+    origin = typing.get_origin(hint)
+    if origin in (types.UnionType, typing.Union):
+        return any(_type_ok(value, h) for h in typing.get_args(hint))
+    if hint is type(None):
+        return value is None
+    if isinstance(value, bool):  # bool is an int subclass: True is not a capacity
+        return hint is bool
+    if hint is float:
+        return isinstance(value, int | float)
+    if origin is list:
+        (item,) = typing.get_args(hint)
+        return isinstance(value, list) and all(_type_ok(v, item) for v in value)
+    return isinstance(value, hint)
+
+
+def _check_types(obj: object, path: str) -> None:
+    """Every field must match its annotation, e.g. capacity: "100" (quoted in YAML) fails here
+    with a clear message instead of a TypeError deep inside the pool."""
+    hints = typing.get_type_hints(type(obj))
+    for f in dataclasses.fields(obj):  # type: ignore[arg-type]
+        value, hint, name = getattr(obj, f.name), hints[f.name], f"{path}{f.name}"
+        if not _type_ok(value, hint):
+            expected = getattr(hint, "__name__", str(hint))
+            raise ConfigError(f"{name} must be {expected}, not {value!r}")
+        for i, item in enumerate(value if isinstance(value, list) else [value]):
+            if dataclasses.is_dataclass(item):
+                _check_types(item, f"{name}[{i}]." if isinstance(value, list) else f"{name}.")
+
+
+def _auto(key: str, v: object) -> float | None:
+    if v is None or v == "auto":
+        return None
+    if isinstance(v, bool) or not isinstance(v, int | float):
+        raise ConfigError(f"session.{key} must be a number or 'auto', not {v!r}")
+    return float(v)
+
+
+def _mapping(v: object, name: str) -> dict[str, Any]:
+    if v is None:
+        return {}
+    if not isinstance(v, dict):
+        raise ConfigError(f"{name} must be a mapping, not {v!r}")
+    return dict(v)
 
 
 def from_dict(d: dict[str, Any] | None) -> Config:
-    d = d or {}
-    sess = dict(d.get("session") or {})
+    d = _mapping(d, "the configuration")
+    sess = _mapping(d.get("session"), "session")
     for key in ("idle_timeout_s", "max_lifetime_s"):
-        sess[key] = _auto(sess.get(key))
-    kw = dict(d.get("keep_warm") or {})
-    kw["schedule"] = [Window(**w) for w in kw.get("schedule") or []]
+        sess[key] = _auto(key, sess.get(key))
+    kw = _mapping(d.get("keep_warm"), "keep_warm")
+    schedule = kw.get("schedule") or []
+    if not isinstance(schedule, list):
+        raise ConfigError("keep_warm.schedule must be a list of windows")
     try:
+        kw["schedule"] = [Window(**_mapping(w, "keep_warm.schedule[]")) for w in schedule]
         cfg = Config(
-            runtime=RuntimeConfig(**(d.get("runtime") or {})),
-            pool=PoolConfig(**(d.get("pool") or {})),
+            runtime=RuntimeConfig(**_mapping(d.get("runtime"), "runtime")),
+            pool=PoolConfig(**_mapping(d.get("pool"), "pool")),
             session=SessionConfig(**sess),
             keep_warm=KeepWarmConfig(**kw),
         )
-    except TypeError as e:  # unknown key
+    except TypeError as e:  # unknown or missing key
         raise ConfigError(str(e)) from e
     return cfg.validate()
 

@@ -1,13 +1,15 @@
-"""Keeper: the pool's housekeeping loop.
+"""Keeper: keeps sessions warm on purpose. Only needed with keep_warm.
 
-Always: take back expired leases, forget sessions the runtime already reclaimed.
-Only when keep_warm asks for it: ping idle sessions and start new ones so at
-least `min_free` stay lendable. That last part is the only thing in this
-library that makes sessions live longer than they otherwise would, i.e. the
-only part that costs money.
+The pool takes back expired leases and forgets reclaimed sessions by itself
+while it is being borrowed from (every pool.housekeeping_interval_s). What it
+cannot do without a clock is act when no traffic comes in: ping idle sessions
+and start new ones so at least `min_free` stay lendable. That is the keeper's
+job, and the only part of this library that makes sessions live longer than
+they otherwise would, i.e. the only part that costs money. Each tick also runs
+a housekeeping pass.
 
-Run one keeper per pool. With a shared store, guard it with a leader lock
-(not part of this PoC).
+Run one keeper per pool. With a shared store, one keeper serves every process,
+e.g. a scheduled function that runs one tick at a time.
 """
 
 from __future__ import annotations
@@ -25,28 +27,13 @@ class Keeper:
         self.pool = pool
 
     def tick(self) -> None:
-        pool, store, stats = self.pool, self.pool.store, self.pool.stats
-        cfg = pool.config
+        pool = self.pool
+        pool.housekeep()
         now = pool.clock()
-        idle_cut, age_cut = pool.cutoffs(now)
-
-        reaped = store.reap(now, pool.idle_timeout_s)
-        for sid in reaped.expired_leases:
-            # The holder vanished mid-request and may still be running: never lend
-            # this microVM to someone else. Stop it instead.
-            stats.inc("lease_expired")
-            pool._stop(sid)
-        stats.inc("idle_expired", len(reaped.idle_gone))
-
-        if cfg.session.on_retire == "stop":
-            while (victim := store.pop_draining(idle_cut, age_cut)) is not None:
-                pool._stop(victim)
-
-        min_free = cfg.keep_warm.effective_min_free(now)
+        min_free = pool.config.keep_warm.effective_min_free(now)
         if min_free > 0:
-            self._keep_warm(min_free, now, idle_cut, age_cut)
-        if reaped.expired_leases or min_free > 0:
-            pool.notify()
+            self._keep_warm(min_free, now, *pool.cutoffs(now))
+            pool.notify(everyone=True)
 
     def _keep_warm(self, min_free: int, now: float, idle_cut: float, age_cut: float) -> None:
         pool, store, stats = self.pool, self.pool.store, self.pool.stats
@@ -68,8 +55,8 @@ class Keeper:
 
         deficit = min_free - store.snapshot(idle_cut, age_cut).free
         for _ in range(max(0, deficit)):
-            fresh = pool._register(now)
-            if fresh is None:  # at capacity: demand already holds everything
+            fresh = pool._new_session(now)
+            if fresh is None:  # at capacity, or the new-session rate limit says wait
                 break
             healthy = True
             try:
@@ -85,9 +72,8 @@ class Keeper:
             try:
                 self.tick()
             except Exception:
-                # One bad tick (store outage, runtime error) must not end housekeeping:
-                # without the keeper, expired leases would never be taken back.
-                self.pool.stats.inc("keeper_errors")
+                # One bad tick (store outage, runtime error) must not end the loop.
+                self.pool.stats.inc("housekeeping_errors")
                 _log.exception("session pool keeper tick failed; retrying in %.1f s", tick_s)
             stop.wait(tick_s)
 

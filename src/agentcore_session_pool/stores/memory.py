@@ -1,17 +1,37 @@
-"""In-memory store. Correct for one process (threads share a lock); nothing more."""
+"""In-memory store. Correct for one process (threads share a lock); nothing more.
+
+Free sessions sit on a stack in the order they were returned, so a borrow takes
+the top one in O(1) instead of scanning. Entries are never removed from the
+middle: an entry whose session has since been lent, retired or reaped is
+stale, and is skipped when it surfaces. Each reap compacts the stack.
+"""
 
 from __future__ import annotations
 
 import threading
+from collections import deque
 
+from .._fork import reset_in_forked_child
 from .base import FREE, LEASED, Lease, PoolState, ReapResult, ReleaseResult, SessionRecord
+
+_Entry = tuple[int, str]  # (token of the lease that ended, session id)
 
 
 class MemoryStore:
+    shared = False  # only this process uses it, so every release reaches the pool's notify()
+
     def __init__(self) -> None:
-        self._records: dict[str, SessionRecord] = {}
-        self._lock = threading.Lock()
         self._token = 0
+        self._reset_after_fork()
+        reset_in_forked_child(self)
+
+    def _reset_after_fork(self) -> None:
+        """Also the initial state. A forked child starts empty: the sessions in the
+        parent's copy are the parent's to lend."""
+        self._records: dict[str, SessionRecord] = {}
+        self._free: deque[_Entry] = deque()  # right end = most recently returned
+        self._aged: dict[str, int] = {}  # free but past their max lifetime: never lent again
+        self._lock = threading.Lock()
 
     # -- helpers (call with the lock held) -----------------------------
     @staticmethod
@@ -31,20 +51,36 @@ class MemoryStore:
             return None
         return r
 
+    def _live(self, token: int, session_id: str) -> SessionRecord | None:
+        """The record an entry points at, if it is still in that same free period."""
+        r = self._records.get(session_id)
+        if r is None or r.state != FREE or r.token != token:
+            return None
+        return r
+
+    def _compact(self) -> None:
+        self._free = deque(e for e in self._free if self._live(*e) is not None)
+        self._aged = {sid: t for sid, t in self._aged.items() if self._live(t, sid) is not None}
+
     # -- contract -------------------------------------------------------
     def acquire(
         self, owner: str, now: float, lease_ttl_s: float, idle_cutoff: float, age_cutoff: float
     ) -> Lease | None:
         with self._lock:
-            best: SessionRecord | None = None
-            for r in self._records.values():
-                if self._lendable(r, idle_cutoff, age_cutoff) and (
-                    best is None or r.last_used_at > best.last_used_at
-                ):
-                    best = r
-            if best is None:
-                return None
-            return self._lease(best, owner, now, lease_ttl_s, reused=True)
+            while self._free:
+                token, sid = self._free[-1]
+                r = self._live(token, sid)
+                if r is None:
+                    self._free.pop()
+                    continue
+                if r.last_used_at <= idle_cutoff:
+                    return None  # the newest is too idle, so is everything under it
+                self._free.pop()
+                if r.created_at <= age_cutoff:
+                    self._aged[sid] = token  # too old to lend; pop_draining takes it from here
+                    continue
+                return self._lease(r, owner, now, lease_ttl_s, reused=True)
+            return None
 
     def register(
         self, session_id: str, owner: str, now: float, lease_ttl_s: float, capacity: int
@@ -73,6 +109,7 @@ class MemoryStore:
                 del self._records[r.session_id]
                 return "retired"
             r.state, r.owner, r.last_used_at = FREE, None, now
+            self._free.append((r.token, r.session_id))
             return "freed"
 
     def retire(self, session_id: str) -> bool:
@@ -80,11 +117,24 @@ class MemoryStore:
             return self._records.pop(session_id, None) is not None
 
     def pop_draining(self, idle_cutoff: float, age_cutoff: float) -> str | None:
+        """O(1): takes sessions found too old by acquire, then too-idle ones from the
+        bottom of the stack. A too-old session still buried under lendable ones is
+        found once borrowing reaches it, or leaves by idling out."""
         with self._lock:
-            for r in self._records.values():
-                if r.state == FREE and not self._lendable(r, idle_cutoff, age_cutoff):
-                    del self._records[r.session_id]
-                    return r.session_id
+            while self._aged:
+                sid, token = self._aged.popitem()
+                if self._live(token, sid) is not None:
+                    del self._records[sid]
+                    return sid
+            while self._free:  # the left end is the least recently used
+                token, sid = self._free[0]
+                r = self._live(token, sid)
+                if r is not None and self._lendable(r, idle_cutoff, age_cutoff):
+                    return None
+                self._free.popleft()
+                if r is not None:
+                    del self._records[sid]
+                    return sid
             return None
 
     def lease_due(
@@ -98,14 +148,17 @@ class MemoryStore:
         keep: int,
     ) -> list[Lease]:
         with self._lock:
-            lendable = sorted(
-                (r for r in self._records.values() if self._lendable(r, idle_cutoff, age_cutoff)),
-                key=lambda r: r.last_used_at,
-                reverse=True,
-            )[:keep]
+            newest: list[SessionRecord] = []
+            for token, sid in reversed(self._free):
+                if len(newest) >= keep:
+                    break
+                r = self._live(token, sid)
+                if r is not None and self._lendable(r, idle_cutoff, age_cutoff):
+                    newest.append(r)
+            # Leasing makes their stack entries stale; release pushes fresh ones.
             return [
                 self._lease(r, owner, now, lease_ttl_s, reused=True)
-                for r in lendable
+                for r in newest
                 if r.last_used_at <= due_cutoff
             ]
 
@@ -119,6 +172,7 @@ class MemoryStore:
                 elif r.state == FREE and r.last_used_at + idle_timeout_s <= now:
                     out.idle_gone.append(r.session_id)
                     del self._records[r.session_id]
+            self._compact()
         return out
 
     def mark_recreated(self, session_id: str, now: float) -> None:
@@ -134,6 +188,8 @@ class MemoryStore:
                 del self._records[sid]
             for r in self._records.values():
                 r.doomed = True
+            self._free.clear()
+            self._aged.clear()
             return free
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:

@@ -11,6 +11,8 @@ class Stats:
     warm_hits: int = 0  # reused and reported warm
     false_warm: int = 0  # reused but reported cold: the defect this project exists to avoid
     saturated: int = 0  # acquire attempts that found the pool full
+    rate_limited: int = 0  # attempts that needed a new session but had to wait for their turn
+    rejected: int = 0  # acquires refused at once because pool.max_waiters were already waiting
     waits: int = 0  # blocking acquires that had to wait
     wait_s_total: float = 0.0
     wait_s_max: float = 0.0
@@ -24,8 +26,14 @@ class Stats:
     stopped: int = 0
     stop_errors: int = 0
     store_errors: int = 0
-    keeper_errors: int = 0  # keeper ticks that raised; the keeper keeps running
+    housekeeping_errors: int = 0  # housekeeping / keeper passes that raised; they keep running
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def _reset_after_fork(self) -> None:
+        """A forked child counts from zero: what happened before is the parent's to report."""
+        fresh = Stats()
+        for f in fields(self):
+            setattr(self, f.name, getattr(fresh, f.name))
 
     def inc(self, name: str, n: float = 1) -> None:
         with self._lock:
