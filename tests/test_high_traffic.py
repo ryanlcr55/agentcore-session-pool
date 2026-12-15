@@ -542,6 +542,14 @@ class RateLimiterTurns(unittest.TestCase):
         limiter.give_back(last)  # nothing booked after it: its slot is free again
         self.assertAlmostEqual(limiter.reserve().wait, 0.2)
 
+    def test_the_whole_burst_is_available_at_once(self):
+        # 19 * 0.05 is not exactly 0.95 in floating point; the last grant must not slip.
+        for rate, burst in [(20, 20), (20, 25), (10, 3), (7, 7), (1000, 50)]:
+            with self.subTest(rate=rate, burst=burst):
+                limiter = RateLimiter(rate, Clock(0), burst)
+                taken = sum(1 for _ in range(burst + 5) if limiter.try_take())
+                self.assertEqual(taken, burst)
+
     def test_a_grant_with_later_bookings_is_not_handed_out_twice(self):
         limiter = RateLimiter(rate=1, clock=Clock(0))
         first = limiter.try_take()

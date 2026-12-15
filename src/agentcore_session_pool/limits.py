@@ -17,6 +17,8 @@ import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 
+_ROUNDING_S = 1e-9  # the schedule is a sum of floats: 19 * 0.05 is not exactly 0.95
+
 
 @dataclass(frozen=True)
 class Grant:
@@ -61,7 +63,8 @@ class RateLimiter:
     def _upcoming(self) -> Grant:
         now = self._clock()
         slot = max(self._next, now)
-        return Grant(max(0.0, slot - self._tolerance - now), slot)
+        wait = slot - self._tolerance - now
+        return Grant(wait if wait > _ROUNDING_S else 0.0, slot)
 
     def give_back(self, grant: Grant) -> None:
         """Return an unused grant. Only the latest one can be: if someone booked after
