@@ -12,9 +12,12 @@ Run one keeper per pool. With a shared store, guard it with a leader lock
 
 from __future__ import annotations
 
+import logging
 import threading
 
 from .pool import SessionPool
+
+_log = logging.getLogger(__name__)
 
 
 class Keeper:
@@ -79,7 +82,13 @@ class Keeper:
 
     def run(self, stop: threading.Event, tick_s: float = 5.0) -> None:
         while not stop.is_set():
-            self.tick()
+            try:
+                self.tick()
+            except Exception:
+                # One bad tick (store outage, runtime error) must not end housekeeping:
+                # without the keeper, expired leases would never be taken back.
+                self.pool.stats.inc("keeper_errors")
+                _log.exception("session pool keeper tick failed; retrying in %.1f s", tick_s)
             stop.wait(tick_s)
 
     def start(self, tick_s: float = 5.0) -> threading.Event:

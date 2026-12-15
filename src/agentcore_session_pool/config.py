@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
@@ -93,9 +94,20 @@ class Config:
             raise ConfigError("keep_warm.min_free must be >= 0")
         if max([k.min_free] + [w.min_free for w in k.schedule]) > p.capacity:
             raise ConfigError("keep_warm.min_free can't exceed pool.capacity")
+        try:
+            ZoneInfo(k.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as e:
+            raise ConfigError(f"keep_warm.timezone {k.timezone!r} is not a known time zone") from e
         for w in k.schedule:
             if not set(w.days) <= set(_DAYS):
                 raise ConfigError(f"keep_warm.schedule days must be among {_DAYS}")
+            if not _is_hhmm(w.start):
+                raise ConfigError(
+                    f"keep_warm.schedule start {w.start!r} must be a quoted 'HH:MM' string"
+                    " (YAML reads an unquoted 11:55 as a number)"
+                )
+            if w.duration_s <= 0:
+                raise ConfigError("keep_warm.schedule duration_s must be > 0")
         return self
 
     def validate_lifecycle(self, idle_timeout_s: float, max_lifetime_s: float) -> None:
@@ -107,6 +119,11 @@ class Config:
             raise ConfigError("session.lifetime_margin_s must be smaller than the max lifetime")
         if k.lead_s >= idle_timeout_s - s.safety_margin_s:
             raise ConfigError("keep_warm.lead_s leaves no room before the idle cutoff")
+
+
+def _is_hhmm(value: object) -> bool:
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", value) if isinstance(value, str) else None
+    return m is not None and int(m[1]) < 24 and int(m[2]) < 60
 
 
 def _auto(v: float | str | None) -> float | None:

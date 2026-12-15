@@ -51,7 +51,7 @@ class SessionPool:
     ) -> None:
         self.config = config.validate()
         self.runtime = runtime
-        self.store: SessionStore = store or MemoryStore()
+        self.store: SessionStore = store if store is not None else MemoryStore()
         self.clock = clock
         self.owner = owner or f"pool-{uuid.uuid4().hex[:8]}"
         self.stats = Stats()

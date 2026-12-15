@@ -24,6 +24,7 @@ class Stats:
     stopped: int = 0
     stop_errors: int = 0
     store_errors: int = 0
+    keeper_errors: int = 0  # keeper ticks that raised; the keeper keeps running
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def inc(self, name: str, n: float = 1) -> None:

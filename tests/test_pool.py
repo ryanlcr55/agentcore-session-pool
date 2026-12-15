@@ -377,6 +377,44 @@ class Resilience(unittest.TestCase):
         pool.release(pool.try_acquire(), healthy=False)
         self.assertEqual(pool.stats.stop_errors, 1)
 
+    def test_keeper_survives_a_failing_tick(self):
+        # One bad tick (store outage, runtime error) must not end housekeeping:
+        # without the keeper, expired leases are never taken back.
+        class FlakyReap(MemoryStore):
+            def __init__(self):
+                super().__init__()
+                self.reaps = 0
+
+            def reap(self, now, idle_timeout_s):
+                self.reaps += 1
+                if self.reaps == 1:
+                    raise StoreUnavailable("redis is down")
+                return super().reap(now, idle_timeout_s)
+
+        store = FlakyReap()
+        pool, _, _ = make(store=store)
+        stop = threading.Event()
+        worker = threading.Thread(target=Keeper(pool).run, args=(stop, 0.01), daemon=True)
+        worker.start()
+        deadline = time.monotonic() + 2
+        while store.reaps < 3 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        alive = worker.is_alive()
+        stop.set()
+        worker.join(1)
+        self.assertTrue(alive)
+        self.assertGreaterEqual(store.reaps, 3)
+        self.assertEqual(pool.stats.keeper_errors, 1)
+
+    def test_custom_store_is_used_even_when_falsy(self):
+        class Sized(MemoryStore):
+            def __len__(self):
+                return len(self._records)  # 0 while empty, so bool(store) is False
+
+        store = Sized()
+        pool, _, _ = make(store=store)
+        self.assertIs(pool.store, store)
+
 
 class ConfigFile(unittest.TestCase):
     def test_example_file_loads(self):
@@ -392,8 +430,12 @@ class ConfigFile(unittest.TestCase):
             {"pool": {"on_exhausted": "panic"}},
             {"pool": {"capacityy": 3}},
             {"pool": {"capacity": 2}, "keep_warm": {"min_free": 3}},
+            {"keep_warm": {"timezone": "Asia/Taipai"}},
+            {"keep_warm": {"schedule": [{"start": "25:00", "duration_s": 60, "min_free": 1}]}},
+            {"keep_warm": {"schedule": [{"start": "noon", "duration_s": 60, "min_free": 1}]}},
+            {"keep_warm": {"schedule": [{"start": "11:55", "duration_s": 0, "min_free": 1}]}},
         ):
-            with self.assertRaises(ConfigError):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 from_dict(bad)
 
     def test_margin_must_fit_inside_runtime_timeout(self):
