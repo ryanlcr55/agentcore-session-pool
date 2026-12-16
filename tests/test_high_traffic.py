@@ -431,6 +431,48 @@ class StopsOwed(unittest.TestCase):
         self.assertEqual(pool.state().total, 0)
 
 
+class ReadingAStoreThatIsDown(unittest.TestCase):
+    """state() and snapshot() answer during a store outage, like everything else."""
+
+    LOG = "agentcore_session_pool.pool"
+
+    class Down(MemoryStore):
+        error: Exception = StoreUnavailable("redis is down")
+
+        def snapshot(self, idle_cutoff, age_cutoff):
+            raise self.error
+
+    def test_state_is_none_and_the_outage_is_counted_and_logged(self):
+        pool, _, _ = make(store=self.Down())
+
+        with self.assertLogs(self.LOG, level="WARNING") as logs:
+            self.assertIsNone(pool.state())
+
+        self.assertEqual(pool.stats.store_errors, 1)
+        self.assertIn("redis is down", logs.output[0])
+
+    def test_snapshot_keeps_what_the_pool_knows_itself(self):
+        pool, _, _ = make(capacity=4, store=self.Down())
+
+        with self.assertLogs(self.LOG, level="WARNING"):
+            snap = pool.snapshot()
+
+        self.assertEqual((snap["capacity"], snap["waiting"], snap["store_errors"]), (4, 0, 1))
+        for gone in ("free", "draining", "leased", "stopping", "saturation"):
+            self.assertNotIn(gone, snap)
+
+    def test_anything_but_an_outage_is_still_raised(self):
+        # A bug in a store must not look like an outage.
+        class Broken(self.Down):
+            error = TypeError("bug")
+
+        pool, _, _ = make(store=Broken())
+
+        with self.assertRaises(TypeError):
+            pool.state()
+        self.assertEqual(pool.stats.store_errors, 0)
+
+
 class BackgroundQueue(unittest.TestCase):
     def setUp(self):
         self.saved = background_module.MAX_PENDING, background_module.IDLE_EXIT_S

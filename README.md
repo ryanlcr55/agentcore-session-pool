@@ -111,6 +111,9 @@ pool.flush()
 # 指標：reuse_rate、false_warm、saturation、rate_limited 等
 pool.snapshot()
 
+# 現在各狀態有幾個 session（free、leased、stopping…）；store 連不上時是 None
+pool.state()
+
 # 程式結束前：等背景的 StopRuntimeSession 做完
 pool.join(timeout=10)
 ```
@@ -145,7 +148,7 @@ pool = SessionPool(cfg, runtime, store=store)
 - **不會重複借出。** 每個操作是一段 Lua script，Redis 會一次執行完，兩個 process 不會借到同一個 session。持有者當掉時，其他任何一個 process 都會在租約到期後收回並停掉那個 session。
 - **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
 - **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
-- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。
+- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
 - **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
 - **保溫。** `Keeper` 只在一個 process 啟動。每個 process 都啟動的話，會各自補足 `min_free`，多開 session。
 - **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。

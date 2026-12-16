@@ -191,7 +191,8 @@ class EmfLine(unittest.TestCase):
                 store.down = True
                 reporter, lines = self.reporter(pool)
 
-                with self.assertLogs("agentcore_session_pool.telemetry", level="WARNING"):
+                # An outage is logged by the pool, any other error by the reporter.
+                with self.assertLogs("agentcore_session_pool", level="WARNING"):
                     self.assertTrue(reporter.emit())
 
                 doc = json.loads(lines[0])

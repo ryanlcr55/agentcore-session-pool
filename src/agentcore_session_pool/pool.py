@@ -339,20 +339,31 @@ class SessionPool:
         """Called, at most once a second, when someone asks for a session and the pool is full."""
         self._saturated_cbs.append(callback)
 
-    def state(self) -> PoolState:
-        return self.store.snapshot(*self.cutoffs(self.clock()))
+    def state(self) -> PoolState | None:
+        """How many sessions the store holds in each state. None while the store cannot
+        be reached: the outage is counted in stats.store_errors and logged, as for any
+        other store call, and no number is made up in its place."""
+        try:
+            return self.store.snapshot(*self.cutoffs(self.clock()))
+        except StoreUnavailable as error:
+            self._store_failed(error)
+            return None
 
     def snapshot(self) -> dict[str, float]:
-        st = self.state()
+        """The counts, capacity and waiting callers; the five numbers read from the store
+        (free, draining, leased, stopping, saturation) are left out while it is down."""
+        st = self.state()  # first, so that a failed read is in store_errors
+        capacity = self.config.pool.capacity
+        known = {**self.stats.as_dict(), "capacity": capacity, "waiting": self._waiting}
+        if st is None:
+            return known
         return {
-            **self.stats.as_dict(),
+            **known,
             "free": st.free,
             "draining": st.draining,
             "leased": st.leased,
             "stopping": st.stopping,
-            "capacity": self.config.pool.capacity,
-            "saturation": st.leased / self.config.pool.capacity,
-            "waiting": self._waiting,
+            "saturation": st.leased / capacity,
         }
 
     def notify(self, everyone: bool = False) -> None:

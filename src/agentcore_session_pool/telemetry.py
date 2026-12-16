@@ -104,9 +104,11 @@ def _levels(pool: SessionPool) -> dict[str, float]:
     capacity = pool.config.pool.capacity
     levels: dict[str, float] = {"capacity": capacity, "waiting": pool.waiting}
     try:
-        state = pool.state()
+        state = pool.state()  # None in an outage, which the pool itself logs
     except Exception as error:
         _log.warning("session pool metrics: the store could not be read (%s)", error)
+        return levels
+    if state is None:
         return levels
     levels.update({name: getattr(state, name) for name in _STATES})
     levels["saturation"] = state.leased / capacity
@@ -401,9 +403,11 @@ class _Instruments:
         observations = []
         for pool, entry in self._registered():
             try:
-                state = pool.state()
+                state = pool.state()  # None in an outage, which the pool itself logs
             except Exception as error:
                 _log.warning("session pool metrics: the store could not be read (%s)", error)
+                continue
+            if state is None:
                 continue
             observations += [
                 self._observation(getattr(state, name), {**entry.attributes, _STATE: name})
