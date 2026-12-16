@@ -462,6 +462,99 @@ class BotoPing(unittest.TestCase):
                 self.assertIs(self.ping(b'{"cold_start": ' + flag.encode() + b"}")[0], False)
 
 
+class Flaky(MemoryStore):
+    """A store that can be switched off: every call then fails, as during an outage."""
+
+    down = False
+
+    def __getattribute__(self, name):
+        attribute = super().__getattribute__(name)
+        if name.startswith("_") or name == "down" or not callable(attribute) or not self.down:
+            return attribute
+
+        def unreachable(*args, **kwargs):
+            raise StoreUnavailable("redis: timed out")
+
+        return unreachable
+
+
+class ReturnsOwed(unittest.TestCase):
+    """A session returned while the store was unreachable is returned again once it
+    answers. Otherwise an outage of a second would leave every session returned during
+    it lent to nobody until its lease ran out, and then stopped."""
+
+    def lost_return(self, **release):
+        store = Flaky()
+        pool, clock, runtime = make(store=store)
+        lease = pool.acquire()
+        clock.advance(1)
+        store.down = True
+        pool.release(lease, **release)  # the store never hears of it
+        store.down = False
+        self.assertEqual(pool.state().leased, 1)
+        return pool, clock, runtime, store, lease
+
+    def test_it_is_returned_when_the_store_is_back(self):
+        pool, clock, runtime, _, lease = self.lost_return()
+        clock.advance(10)
+        pool.housekeep()
+        self.assertEqual((pool.state().free, pool.state().leased), (1, 0))
+        again = pool.acquire()
+        self.assertEqual((again.session_id, again.reused), (lease.session_id, True))
+        self.assertEqual(runtime.stopped, [])
+
+    def test_the_first_borrow_after_the_outage_brings_it_back(self):
+        # Not only the next housekeeping pass, which may be seconds away.
+        pool, _, _, _, lease = self.lost_return()
+        first = pool.acquire()  # finds the store answering again
+        self.assertNotEqual(first.session_id, lease.session_id)
+        second = pool.acquire()
+        self.assertEqual((second.session_id, second.reused), (lease.session_id, True))
+
+    def test_it_idles_from_when_it_was_really_returned(self):
+        pool, clock, *_ = self.lost_return()
+        clock.advance(IDLE - 60 - 1)  # one second before it is too idle to lend
+        pool.housekeep()
+        self.assertEqual(pool.state().free, 1)
+        clock.advance(1)
+        self.assertEqual((pool.state().free, pool.state().draining), (0, 1))
+
+    def test_one_returned_as_unhealthy_is_still_stopped(self):
+        pool, clock, runtime, _, lease = self.lost_return(healthy=False)
+        clock.advance(10)
+        pool.housekeep()
+        self.assertEqual(runtime.stopped, [lease.session_id])
+        self.assertEqual(pool.state().total, 0)
+
+    def test_while_the_store_is_still_down_it_waits(self):
+        pool, clock, runtime, store, _ = self.lost_return()
+        store.down = True
+        for _ in range(3):
+            clock.advance(10)
+            with self.assertRaises(StoreUnavailable):
+                pool.housekeep()
+        store.down = False
+        pool.housekeep()
+        self.assertEqual((pool.state().free, pool.state().leased), (1, 0))
+        self.assertEqual(runtime.stopped, [])
+
+    def test_one_already_taken_back_is_let_go(self):
+        pool, clock, _, store, _ = self.lost_return()
+        clock.advance(200)
+        store.reap(clock(), IDLE)  # another process found the lease run out
+        pool.housekeep()
+        self.assertEqual(pool.stats.stale_releases, 1)
+        pool.housekeep()
+        self.assertEqual(pool.stats.stale_releases, 1)  # asked once, not at every pass
+
+    def test_a_forked_child_does_not_make_its_parents_returns(self):
+        pool, clock, *_ = self.lost_return()
+        pool._reset_after_fork()
+        clock.advance(10)
+        pool.housekeep()
+        self.assertEqual(pool.state().leased, 1)  # still the parent's to return
+
+
 class Resilience(unittest.TestCase):
     def test_store_outage_degrades_to_fresh_sessions(self):
         class Down(MemoryStore):
@@ -474,6 +567,39 @@ class Resilience(unittest.TestCase):
         self.assertEqual(pool.stats.store_errors, 1)
         pool.release(lease)
         self.assertEqual(rt.stopped, [lease.session_id])
+
+    def test_a_store_that_fails_is_reported_now_and_then_not_per_request(self):
+        # Nothing else tells an operator that every request is a cold start again.
+        class Down(MemoryStore):
+            def acquire(self, *a, **k):
+                raise StoreUnavailable("redis: connection refused")
+
+        pool, clock, _ = make(store=Down())
+        with self.assertLogs("agentcore_session_pool", "WARNING") as logs:
+            for _ in range(3):
+                pool.acquire()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("connection refused", logs.output[0])
+        clock.advance(31)
+        with self.assertLogs("agentcore_session_pool", "WARNING") as logs:
+            pool.acquire()
+        self.assertEqual(len(logs.records), 1)
+        self.assertIn("3 call", logs.output[0])  # the two it kept quiet about, and this one
+        self.assertEqual(pool.stats.store_errors, 4)
+
+    def test_housekeeping_on_a_store_that_is_down_does_not_fill_the_log(self):
+        class Down(MemoryStore):
+            def reap(self, *a, **k):
+                raise StoreUnavailable("redis: connection refused")
+
+        pool, clock, _ = make(store=Down(), pool={"housekeeping_interval_s": 5})
+        with self.assertLogs("agentcore_session_pool", "WARNING") as logs:
+            for _ in range(4):
+                clock.advance(6)  # housekeeping is due each time
+                pool.release(pool.acquire())
+        self.assertEqual(len(logs.records), 1)  # and that one without a traceback
+        self.assertIsNone(logs.records[0].exc_info)
+        self.assertEqual(pool.stats.housekeeping_errors, 4)
 
     def test_store_outage_does_not_fail_a_caller_who_found_the_pool_full(self):
         class NoSnapshot(MemoryStore):

@@ -29,12 +29,14 @@ classifiers = [
 
 [project.optional-dependencies]
 aws = ["boto3>=1.40"]
+redis = ["redis>=5"]
 dev = [
     "boto3>=1.40",
     "build>=1.2",
     "mypy==2.4.*",   # pinned: new releases add checks and would fail CI without a code change
     "pytest>=8",
     "pytest-cov>=5",
+    "redis>=5",
     "ruff==0.17.*",  # pinned for the same reason (new rules, format style changes)
     "twine>=6",
     "types-PyYAML",

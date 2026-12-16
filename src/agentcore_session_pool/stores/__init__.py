@@ -11,6 +11,7 @@ from .base import (
     StoreUnavailable,
 )
 from .memory import MemoryStore
+from .redis import RedisStore
 
 __all__ = [
     "FREE",
@@ -20,6 +21,7 @@ __all__ = [
     "MemoryStore",
     "PoolState",
     "ReapResult",
+    "RedisStore",
     "ReleaseResult",
     "SessionRecord",
     "SessionStore",

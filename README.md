@@ -44,8 +44,9 @@ session 池讓請求重複使用還活著的 session。需要的 session 數取�
 需要 Python 3.11 以上。
 
 ```bash
-pip install "agentcore-session-pool[aws]"   # 含 boto3，使用內建的 BotoRuntime
-pip install agentcore-session-pool          # 只裝核心（依賴 PyYAML），自己實作 RuntimeClient
+pip install "agentcore-session-pool[aws]"         # 含 boto3，使用內建的 BotoRuntime
+pip install "agentcore-session-pool[aws,redis]"   # 再加上 Redis：多個 process 共用一個池
+pip install agentcore-session-pool                # 只裝核心（依賴 PyYAML），自己實作 RuntimeClient
 ```
 
 ## 用法
@@ -125,6 +126,32 @@ Keeper(pool).start()  # 背景執行緒，每 5 秒 ping 快逾時的 session、
 
 沒開保溫時不需要 `Keeper`。
 
+### 多個 process 共用一個池（Redis）
+
+沒有指定 store 時，池只存在一個 process 裡。多台機器、多個 worker 或多個 Lambda 執行環境要共用同一批 session，就把 session 清單放進 Redis：
+
+```python
+import os
+
+from agentcore_session_pool import RedisStore
+
+runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+store = RedisStore.from_url(os.environ["POOL_REDIS_URL"], name="my-agent")
+pool = SessionPool(cfg, runtime, store=store)
+```
+
+- **同一個 Redis 上 `name` 相同的 process 共用一個池。** `capacity` 與 `max_new_sessions_per_s` 變成所有 process 加起來的上限。一個 runtime endpoint 用一個 `name`。
+- **不會重複借出。** 每個操作是一段 Lua script，Redis 會一次執行完，兩個 process 不會借到同一個 session。持有者當掉時，其他任何一個 process 都會在租約到期後收回並停掉那個 session。
+- **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
+- **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
+- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。
+- **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
+- **保溫。** `Keeper` 只在一個 process 啟動。每個 process 都啟動的話，會各自補足 `min_free`，多開 session。
+- **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。
+- **叢集。** 一個池的 key 都在同一個 hash slot。`from_url` 建立的是一般的 client，適用於單機、主從，以及只有一個分片的叢集；多個分片的叢集要自己建立 redis-py 的 `RedisCluster` 再傳入 `RedisStore(client, name=...)`（一般的 client 連到別的分片會收到 `MOVED`，這是 Redis 文件記載的行為）。
+- **測試過的環境。** Redis 7.4：單機、叢集模式，以及透過 `RedisCluster` client 連到單一節點的叢集，都通過全部共用測試。多個分片的叢集、Amazon ElastiCache、MemoryDB 與 Valkey 還沒有實測；如果它不允許 script 讀取時間，建立 store 時加上 `server_time=False`，速率限制改用各台機器的時鐘（時鐘每差 50 毫秒，同一瞬間會多放行 1 個新 session）。
+- 連線字串有密碼時，從環境變數或 Secrets Manager 讀取，不要寫進程式或設定檔；正式環境用 `rediss://`（TLS）。
+
 ### Agent 端
 
 在 agent 裡用 `warm_guard` 回報這台 microVM 是不是第一次被呼叫。重複使用的 session 卻回報冷啟動，代表池借出了一個其實已被回收的 session（假熱），會計入 `false_warm`。
@@ -192,7 +219,8 @@ pool:
 
 這是 0.1 版（Alpha），請先在非正式環境評估。
 
-- **只有記憶體 store。** 每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算：所有 instance 加起來，session 數要低於帳號名額，每秒新 session 數要低於 25。跨 instance 共用的 Redis／DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。在 AWS Lambda 上，每個執行環境一次只處理一個請求，所以各自的池最多只有 1 個 session，要等共用的 store 才能發揮完整效果。
+- **共用的 store 目前只有 Redis。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用 Redis store 才能跨執行環境重複使用。DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。
+- **共用 store 時，`Keeper` 還不會自己選出一個負責的 process。** 開保溫的話，只在一個 process 啟動它。
 - **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
@@ -204,6 +232,11 @@ pool:
 ```bash
 pip install -e ".[dev]"
 pytest --cov
+
+# RedisStore 的測試需要一個真的 Redis；沒設 TEST_REDIS_URL 時會略過
+docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest --cov
+# 再設 TEST_REDIS_CLUSTER_URL（叢集任一節點的位址），會用 RedisCluster client 把共用測試再跑一次
 ruff check . && ruff format --check .
 mypy
 ```

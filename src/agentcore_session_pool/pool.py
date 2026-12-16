@@ -16,6 +16,7 @@ import random
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -37,6 +38,7 @@ POLL_MAX_S = 0.5
 LOCAL_RECHECK_S = 1.0
 SATURATED_CALLBACK_EVERY_S = 1.0
 STOP_RETRY_S = 30.0  # a stop not confirmed after this long is made again, by any process
+STORE_WARNING_EVERY_S = 30.0  # a store that keeps failing is reported this often
 
 
 class PoolExhausted(Exception):
@@ -128,6 +130,13 @@ class SessionPool:
         self._stops_under_way: set[str] = set()  # queued or running in this process
         self._stop_errors_unreported = 0
         self._last_stop_warning = -math.inf
+        self._returns_lock = threading.Lock()
+        # Returns the store could not be told of: (lease, returned at, retire).
+        self._returns_owed: deque[tuple[Lease, float, bool]] = deque()
+        self._settling_queued = False
+        self._store_warning_lock = threading.Lock()
+        self._store_errors_unreported = 0
+        self._last_store_warning = -math.inf
         self._housekeeping_lock = threading.Lock()
         self._housekeeping_queued = False
         self._callback_lock = threading.Lock()
@@ -204,17 +213,54 @@ class SessionPool:
         if not lease.managed:
             self._stop(lease.session_id, holds_slot=False)  # don't leave it lingering
             return
+        owed = (lease, self.clock(), not healthy)
+        if not self._return(*owed):
+            with self._returns_lock:
+                self._returns_owed.append(owed)  # made again once the store answers
+
+    def _return(self, lease: Lease, at: float, retire: bool) -> bool:
+        """False if the store could not be told."""
         try:
-            result = self.store.release(lease, self.clock(), retire=not healthy)
-        except StoreUnavailable:
-            self.stats.inc("store_errors")
-            return
+            result = self.store.release(lease, at, retire=retire)
+        except StoreUnavailable as error:
+            self._store_failed(error)
+            return False
         if result == "stale":
             self.stats.inc("stale_releases")
         elif result == "retired":
             self._stop(lease.session_id)  # its slot frees up once the stop is done
         else:
             self.notify()
+        return True
+
+    def _settle_returns(self) -> None:
+        """Make the returns the store missed while it could not be reached. Until it
+        hears of one, that session is lent to nobody, and once its lease ran out it
+        would be taken for abandoned and stopped: an outage of a second would cost
+        every session returned during it."""
+        while True:
+            with self._returns_lock:
+                if not self._returns_owed:
+                    return
+                owed = self._returns_owed.popleft()
+            if not self._return(*owed):
+                with self._returns_lock:
+                    self._returns_owed.appendleft(owed)
+                return
+
+    def _settle_returns_soon(self) -> None:
+        with self._returns_lock:
+            if self._settling_queued or not self._returns_owed:
+                return
+            self._settling_queued = True
+        self._background.submit(self._settle_returns_in_background)
+
+    def _settle_returns_in_background(self) -> None:
+        try:
+            self._settle_returns()
+        finally:
+            with self._returns_lock:
+                self._settling_queued = False
 
     def renew(self, lease: Lease) -> bool:
         """Extend a lease during a long or streaming request. False once the lease is
@@ -223,8 +269,8 @@ class SessionPool:
             return True
         try:
             ok = self.store.renew(lease, self.clock(), self.config.pool.lease_ttl_s)
-        except StoreUnavailable:
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:
+            self._store_failed(error)
             return True
         if not ok:
             self.stats.inc("stale_releases")
@@ -241,8 +287,8 @@ class SessionPool:
         self.stats.inc("false_warm")
         try:
             self.store.mark_recreated(lease.session_id, self.clock())
-        except StoreUnavailable:  # its age stays as it was: lent a little less long
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:  # its age stays as it was: lent a little less long
+            self._store_failed(error)
 
     # -- operations -------------------------------------------------------
     def housekeep(self) -> None:
@@ -250,6 +296,7 @@ class SessionPool:
         stops still owed and, with session.on_retire: stop, stop the sessions no longer
         lent. Borrowing runs this by itself every pool.housekeeping_interval_s; call it
         to force a pass."""
+        self._settle_returns()  # first: a return owed must not be mistaken for a lost lease
         now = self.clock()
         reaped = self.store.reap(now, self.idle_timeout_s)
         for sid in reaped.expired_leases:
@@ -330,6 +377,8 @@ class SessionPool:
         p = self.config.pool
         try:
             lease = self.store.acquire(self.owner, now, p.lease_ttl_s, idle_cut, age_cut)
+            if self._returns_owed:  # the store answers again
+                self._settle_returns_soon()
             if lease:
                 if grant:
                     self._give_back(grant)
@@ -342,9 +391,9 @@ class SessionPool:
                         self.stats.inc("rate_limited")
                     return _Blocked.RATE
             lease = self._register_or_evict(now, idle_cut, age_cut)
-        except StoreUnavailable:
+        except StoreUnavailable as error:
             # The pool must never become a single point of failure: degrade to "no pool".
-            self.stats.inc("store_errors")
+            self._store_failed(error)
             if grant:
                 self._give_back(grant)
             return self._unmanaged(now)
@@ -385,8 +434,8 @@ class SessionPool:
         grant: Grant | None = None
         try:
             grant = self._limiter.reserve()  # may be a store round trip: no lock held
-        except StoreUnavailable:  # no booking: the next attempt falls back by itself
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:  # no booking: the next attempt falls back by itself
+            self._store_failed(error)
         finally:
             with self._cond:
                 self._booking_on_its_way = False
@@ -465,8 +514,8 @@ class SessionPool:
         only leaves the limit a little stricter than configured."""
         try:
             self._limiter.give_back(grant)
-        except StoreUnavailable:
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:
+            self._store_failed(error)
 
     def _exhausted(self, reason: str) -> Lease:
         if self.config.pool.on_exhausted == "overflow":
@@ -524,14 +573,32 @@ class SessionPool:
             self._last_callback = now
         try:
             st = self.store.snapshot(idle_cut, age_cut)
-        except StoreUnavailable:  # nothing to tell the hooks; the caller is still answered
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:  # nothing to tell the hooks; the caller is still answered
+            self._store_failed(error)
             return
         for cb in list(self._saturated_cbs):
             try:
                 cb(st)
             except Exception:  # an alerting hook must not fail the request
                 _log.exception("on_saturated callback failed")
+
+    def _store_failed(self, error: StoreUnavailable) -> None:
+        """Count it, and say so once in a while. Callers are still served, so nothing
+        else tells an operator that the pool has stopped pooling."""
+        self.stats.inc("store_errors")
+        now = self._elapsed()
+        with self._store_warning_lock:
+            self._store_errors_unreported += 1
+            if 0 <= now - self._last_store_warning < STORE_WARNING_EVERY_S:
+                return
+            failed, self._store_errors_unreported = self._store_errors_unreported, 0
+            self._last_store_warning = now
+        _log.warning(
+            "the session store failed %d call(s); latest error: %s. Meanwhile callers "
+            "are given new sessions, each a cold start, and returned ones are not reused",
+            failed,
+            error,
+        )
 
     def _report_failed_stop(self, error: Exception) -> None:
         """One warning per retry period, however many stops fail. An outage must not
@@ -568,6 +635,9 @@ class SessionPool:
     def _housekeep_quietly(self) -> None:
         try:
             self.housekeep()
+        except StoreUnavailable as error:  # an outage: said once in a while, not at every pass
+            self.stats.inc("housekeeping_errors")
+            self._store_failed(error)
         except Exception:
             self.stats.inc("housekeeping_errors")
             _log.exception("session pool housekeeping failed")
@@ -601,7 +671,7 @@ class SessionPool:
             return
         try:
             self.store.stopped(session_id)
-        except StoreUnavailable:  # the store still waits for it: the retry reports again
-            self.stats.inc("store_errors")
+        except StoreUnavailable as error:  # the store still waits for it: the retry reports again
+            self._store_failed(error)
             return
         self.notify()  # its slot is free now

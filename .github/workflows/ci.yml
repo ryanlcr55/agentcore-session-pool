@@ -27,16 +27,41 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    services:
+      # RedisStore is tested on a real server. With TEST_REDIS_URL set, a server that
+      # cannot be reached fails those tests; they are never skipped here.
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_REDIS_URL: redis://localhost:6379/0
+      TEST_REDIS_CLUSTER_URL: redis://127.0.0.1:6380/0
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Start a one-node Redis cluster
+        # A service container cannot be given the server's arguments, so start it here.
+        run: |
+          docker run -d --name redis-cluster -p 6380:6380 redis:7-alpine \
+            redis-server --port 6380 --cluster-enabled yes --cluster-announce-ip 127.0.0.1
+          until docker exec redis-cluster redis-cli -p 6380 ping; do sleep 1; done
+          docker exec redis-cluster redis-cli -p 6380 cluster addslotsrange 0 16383
+          until docker exec redis-cluster redis-cli -p 6380 cluster info | grep -q cluster_state:ok
+          do sleep 1; done
       - run: python -m pip install -e ".[dev]"
       - run: pytest --cov --cov-report=term --cov-fail-under=80
 
   core-only:
-    # The base install must work without the [aws] extra (boto3 is imported lazily).
+    # The base install must work without the [aws] and [redis] extras: boto3 and redis
+    # are imported only when the part that needs them is used.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +69,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install . pytest
-      - run: python -c "import importlib.util as u; assert u.find_spec('boto3') is None"
+      - run: python -c "import importlib.util as u; assert not any(u.find_spec(m) for m in ('boto3', 'redis'))"
       - run: pytest
 
   build:

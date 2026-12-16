@@ -92,7 +92,9 @@ class SessionStore(Protocol):
         self, session_id: str, owner: str, now: float, lease_ttl_s: float, capacity: int
     ) -> Lease | None:
         """Add a brand-new session as LEASED, only while fewer than capacity sessions
-        are tracked, counting the ones being stopped."""
+        are tracked, counting the ones being stopped. None for a session already
+        tracked; a store reached over a network may instead answer the very same call,
+        sent again because its reply was lost, with the lease that call made."""
 
     def renew(self, lease: Lease, now: float, lease_ttl_s: float) -> bool: ...
 

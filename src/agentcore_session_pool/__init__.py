@@ -4,7 +4,14 @@ from .config import Config, ConfigError, from_dict, load_config
 from .keeper import Keeper
 from .pool import Borrowed, PoolExhausted, SessionPool, new_session_id
 from .runtime import BotoRuntime, RuntimeClient
-from .stores import Lease, MemoryStore, PoolState, SessionStore, StoreUnavailable
+from .stores import (
+    Lease,
+    MemoryStore,
+    PoolState,
+    RedisStore,
+    SessionStore,
+    StoreUnavailable,
+)
 
 __version__ = "0.1.0"
 
@@ -18,6 +25,7 @@ __all__ = [
     "MemoryStore",
     "PoolExhausted",
     "PoolState",
+    "RedisStore",
     "RuntimeClient",
     "SessionPool",
     "SessionStore",
