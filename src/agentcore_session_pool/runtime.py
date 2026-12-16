@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+
+if TYPE_CHECKING:
+    from botocore.config import Config
 
 
 class RuntimeClient(Protocol):
@@ -27,12 +29,16 @@ class BotoRuntime:
     {"cold_start": bool} in the reply -- see agentcore_session_pool.agent.warm_guard.
     """
 
-    def __init__(self, arn: str, region: str, qualifier: str = "DEFAULT") -> None:
+    def __init__(
+        self, arn: str, region: str, qualifier: str = "DEFAULT", config: Config | None = None
+    ) -> None:
+        """config: botocore settings for both clients, e.g. timeouts and retries. Left
+        out, boto3's own apply: 60 s to connect, 60 s to read, its default retries."""
         import boto3
 
         self.arn, self.qualifier = arn, qualifier
-        self._data = boto3.client("bedrock-agentcore", region_name=region)
-        self._control = boto3.client("bedrock-agentcore-control", region_name=region)
+        self._data = boto3.client("bedrock-agentcore", region_name=region, config=config)
+        self._control = boto3.client("bedrock-agentcore-control", region_name=region, config=config)
 
     def get_lifecycle(self) -> tuple[float, float]:
         runtime_id = self.arn.rsplit("/", 1)[-1]
@@ -57,13 +63,18 @@ class BotoRuntime:
         return _reply(resp["response"].read()).get("cold_start") is True
 
     def stop(self, session_id: str) -> None:
-        already_gone = self._data.exceptions.ResourceNotFoundException
-        with contextlib.suppress(already_gone):  # terminated before we asked: fine
+        try:
             self._data.stop_runtime_session(
                 agentRuntimeArn=self.arn,
                 qualifier=self.qualifier,
                 runtimeSessionId=session_id,
             )
+        except self._data.exceptions.ResourceNotFoundException as error:
+            # The runtime gives this same error for a session that is already gone and
+            # for a runtime or endpoint that does not exist. Only the first means the
+            # job is done, and only that one names the session.
+            if session_id not in str(error):
+                raise
 
 
 def _reply(raw: bytes) -> dict[str, object]:

@@ -82,6 +82,17 @@ def ask(prompt: str) -> dict:
         return body
 ```
 
+`BotoRuntime` 只負責池自己要做的事：讀取 runtime 的逾時設定、保溫用的 ping、停止 session；呼叫 agent 用你自己的 client。它的連線設定預設沿用 boto3（連線與讀取逾時各 60 秒），要調整就傳入 `config`：
+
+```python
+runtime = BotoRuntime(
+    cfg.runtime.arn,
+    cfg.runtime.region,
+    cfg.runtime.qualifier,
+    config=Config(connect_timeout=5, read_timeout=30, retries={"mode": "standard"}),
+)
+```
+
 區塊內拋出例外時，這個 session 會被視為狀態不明，不會再借給別人。
 
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還。
@@ -184,7 +195,7 @@ pool:
 - **只有記憶體 store。** 每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算：所有 instance 加起來，session 數要低於帳號名額，每秒新 session 數要低於 25。跨 instance 共用的 Redis／DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。在 AWS Lambda 上，每個執行環境一次只處理一個請求，所以各自的池最多只有 1 個 session，要等共用的 store 才能發揮完整效果。
 - **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
-- **`BotoRuntime` 還沒對真實的 runtime 執行過。** 上面的實測用的是介面相同、已經驗證過的另一份實作；`ping` 讀取回應的方式已經與它一致（一般 JSON、event stream、重複編碼的 JSON），其餘之後會合併進套件。
+- **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
 - **還沒驗證**：同一個 session 能不能先後被不同的使用者身分（JWT、`runtimeUserId`）呼叫。對啟用使用者層級授權的 runtime，這決定了能不能使用。
 - 還沒有 async API，也還沒有 CloudWatch EMF、OpenTelemetry 的指標輸出。
 

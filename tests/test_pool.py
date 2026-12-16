@@ -5,11 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 
 from agentcore_session_pool import (
     BotoRuntime,
@@ -319,6 +322,35 @@ class KeepWarm(unittest.TestCase):
         self.assertEqual(pool.config.keep_warm.effective_min_free(clock.t), 0)
 
 
+class BotoClients(unittest.TestCase):
+    """How BotoRuntime builds its clients, against a stand-in for the boto3 module."""
+
+    ARN = "arn:aws:bedrock-agentcore:region:account:runtime/rt-1"
+
+    def build(self, **kwargs):
+        made = []
+
+        def client(name, **options):
+            made.append((name, options))
+            return object()
+
+        with mock.patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=client)}):
+            BotoRuntime(self.ARN, "ap-northeast-1", **kwargs)
+        return made
+
+    def test_clients_use_boto3s_own_settings_unless_told_otherwise(self):
+        options = {"region_name": "ap-northeast-1", "config": None}
+        self.assertEqual(
+            self.build(),
+            [("bedrock-agentcore", options), ("bedrock-agentcore-control", options)],
+        )
+
+    def test_connection_settings_reach_both_clients(self):
+        settings = object()  # a botocore Config: timeouts, retries, connection pool
+        made = self.build(qualifier="prod", config=settings)
+        self.assertEqual([options["config"] for _, options in made], [settings, settings])
+
+
 class BotoStop(unittest.TestCase):
     """BotoRuntime.stop against a stand-in client: boto3 itself is not needed."""
 
@@ -347,9 +379,20 @@ class BotoStop(unittest.TestCase):
         expected = {"agentRuntimeArn": "arn", "qualifier": "DEFAULT", "runtimeSessionId": "s" * 33}
         self.assertEqual(calls, [expected])
 
+    # Both answers below are the 404 ResourceNotFoundException a real runtime gave
+    # (ap-northeast-1, 2026-12-15); only the wording tells them apart.
     def test_a_session_already_gone_counts_as_stopped(self):
-        rt, _ = self.runtime(self.NotFound())
-        rt.stop("s" * 33)  # the pool must not keep trying to stop it
+        sid = "s" * 33
+        rt, _ = self.runtime(self.NotFound(f"Session {sid} not found or has been terminated"))
+        rt.stop(sid)  # the pool must not keep trying to stop it
+
+    def test_a_runtime_or_endpoint_that_does_not_exist_is_not_a_stopped_session(self):
+        # A mistyped qualifier would otherwise make every stop look done while the
+        # sessions live on at the runtime.
+        missing = "No endpoint or agent found with qualifier 'DEFAULT' for agent 'arn'"
+        rt, _ = self.runtime(self.NotFound(missing))
+        with self.assertRaises(self.NotFound):
+            rt.stop("s" * 33)
 
     def test_any_other_failure_is_raised_so_the_pool_tries_again(self):
         rt, _ = self.runtime(OSError("network"))
