@@ -60,8 +60,8 @@ jobs:
       - run: pytest --cov --cov-report=term --cov-fail-under=80
 
   core-only:
-    # The base install must work without the [aws] and [redis] extras: boto3 and redis
-    # are imported only when the part that needs them is used.
+    # The base install must work without the [aws], [redis] and [otel] extras: boto3,
+    # redis and opentelemetry are imported only when the part that needs them is used.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +69,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install . pytest
-      - run: python -c "import importlib.util as u; assert not any(u.find_spec(m) for m in ('boto3', 'redis'))"
+      - run: python -c "import importlib.util as u; assert not any(u.find_spec(m) for m in ('boto3', 'redis', 'opentelemetry'))"
       - run: pytest
 
   build:

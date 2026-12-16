@@ -22,12 +22,12 @@ def test_public_names_resolve() -> None:
     assert missing == []
 
 
-def test_boto3_and_redis_are_optional() -> None:
-    # BotoRuntime and RedisStore import them when used, so the core works without the
-    # [aws] and [redis] extras.
+def test_boto3_redis_and_opentelemetry_are_optional() -> None:
+    # BotoRuntime, RedisStore and instrument_opentelemetry import them when used, so the
+    # core works without the [aws], [redis] and [otel] extras.
     requires = metadata.requires("agentcore-session-pool") or []
     core = [r.lower() for r in requires if "extra ==" not in r]
-    assert not any(r.startswith(("boto3", "redis")) for r in core)
+    assert not any(r.startswith(("boto3", "redis", "opentelemetry")) for r in core)
 
 
 def test_importing_the_package_loads_neither_boto3_nor_redis() -> None:

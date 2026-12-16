@@ -46,6 +46,7 @@ session 池讓請求重複使用還活著的 session。需要的 session 數取�
 ```bash
 pip install "agentcore-session-pool[aws]"         # 含 boto3，使用內建的 BotoRuntime
 pip install "agentcore-session-pool[aws,redis]"   # 再加上 Redis：多個 process 共用一個池
+pip install "agentcore-session-pool[aws,otel]"    # 再加上 OpenTelemetry 的指標輸出
 pip install agentcore-session-pool                # 只裝核心（依賴 PyYAML），自己實作 RuntimeClient
 ```
 
@@ -152,6 +153,42 @@ pool = SessionPool(cfg, runtime, store=store)
 - **測試過的環境。** Redis 7.4：單機、叢集模式，以及透過 `RedisCluster` client 連到單一節點的叢集，都通過全部共用測試。多個分片的叢集、Amazon ElastiCache、MemoryDB 與 Valkey 還沒有實測；如果它不允許 script 讀取時間，建立 store 時加上 `server_time=False`，速率限制改用各台機器的時鐘（時鐘每差 50 毫秒，同一瞬間會多放行 1 個新 session）。
 - 連線字串有密碼時，從環境變數或 Secrets Manager 讀取，不要寫進程式或設定檔；正式環境用 `rediss://`（TLS）。
 
+### 指標輸出（選用）
+
+`pool.snapshot()` 的數字可以送到 CloudWatch 或 OpenTelemetry。兩者都要自己啟動，不在借還的路徑上，設定好之後也不會把錯誤丟回你的程式（失敗會寫 log，數字下次再送）。
+
+```python
+from agentcore_session_pool.telemetry import EmfReporter, instrument_opentelemetry
+
+# CloudWatch：embedded metric format，一行一筆，預設寫到 stdout。
+# 這一行進了 CloudWatch Logs（Lambda、送 log 到 CloudWatch 的容器）就會變成指標
+# 一個池只建一個 reporter，跟池放在一起（Lambda 就放在 handler 外面）：
+# 它記得上一行送到哪裡，每次新建都會從頭算，重複送出
+reporter = EmfReporter(pool)
+reporter.start()   # 每 60 秒一行；程式結束時會自動補寫最後一行
+reporter.stop()    # 或自己停：寫最後一行、等執行緒結束
+reporter.emit()    # 或自己決定何時寫，例如 Lambda 每次呼叫結束時（不必 start）
+
+# OpenTelemetry：pip install "agentcore-session-pool[otel]"
+# 多久收一次、送去哪裡，由你設定的 OpenTelemetry SDK 決定
+instrument_opentelemetry(pool)
+```
+
+| 數字 | CloudWatch（EMF） | OpenTelemetry |
+| --- | --- | --- |
+| 次數：`reused`、`created`、`false_warm`、`saturated`、`rate_limited`、`exhausted`、`overflow`、`stop_errors`、`store_errors` 等 20 個 | 上一行之後的增加量，名稱改成 `Reused`、`FalseWarm` 這種寫法 | 累計值，`agentcore.session_pool.reused` 這種寫法 |
+| 等待時間 `wait_s_total` | `WaitTime`（秒） | `agentcore.session_pool.wait_time`（秒） |
+| session 數 | `Free`、`Draining`、`Leased`、`Stopping` | `agentcore.session_pool.session.count`，以 `agentcore.session_pool.session.state` 屬性區分 |
+| 上限、等待中的呼叫 | `Capacity`、`Waiting` | `agentcore.session_pool.session.max`、`agentcore.session_pool.session.pending_requests` |
+| 使用率 | `Saturation`（0 到 1） | 無，用 leased 除以 max |
+
+- 不輸出比例（`reuse_rate`、`false_warm_rate`）：請在圖表上用次數相除，比例的平均不等於整體的比例。`wait_s_max` 是開機以來的最大值，也不輸出。
+- CloudWatch 的命名空間預設是 `AgentCoreSessionPool`，唯一的維度是 runtime 的 ID（不含帳號 ID）。可以用 `namespace`、`dimensions` 改。每一組不同的維度值會多出 28 個自訂指標，各自計費，不要放請求或 session 的 ID。CloudWatch 會默默丟掉的名稱或值（命名空間用了英數字與 `. - _ / # :`、空白以外的字元、太長、超過 30 個維度），這裡建立時就會拒絕。
+- OpenTelemetry 的名稱比照它的資料庫連線池指標（`db.client.connection.*`）。一個 meter 上可以有多個池，用 `attributes` 區分，例如 `attributes={"pool": "chat"}`；新的池沿用已經不在的池的 `attributes`（例如重新設定後重建），次數會接著累加，不會掉回 0。
+- 多個 process：次數是各 process 自己的，加總即可。session 數在記憶體 store 也是各 process 自己的；共用的 store（Redis）則是每個 process 回報同一個池，要取最大值，不是加總。
+- store 連不上時，次數照常輸出，只少了 session 數（和 `Saturation`）。每次收集會讀一次 store；共用 store 是一次網路往返。
+- prefork 伺服器（例如 gunicorn `--preload`）：`EmfReporter(...).start()` 與 `instrument_opentelemetry()` 都要在 fork 之後、每個 worker 各做一次，和 `Keeper` 一樣。
+
 ### Agent 端
 
 在 agent 裡用 `warm_guard` 回報這台 microVM 是不是第一次被呼叫。重複使用的 session 卻回報冷啟動，代表池借出了一個其實已被回收的 session（假熱），會計入 `false_warm`。
@@ -225,7 +262,7 @@ pool:
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
 - **還沒驗證**：同一個 session 能不能先後被不同的使用者身分（JWT、`runtimeUserId`）呼叫。對啟用使用者層級授權的 runtime，這決定了能不能使用。
-- 還沒有 async API，也還沒有 CloudWatch EMF、OpenTelemetry 的指標輸出。
+- 還沒有 async API。
 
 ## 開發
 
