@@ -14,11 +14,18 @@ from __future__ import annotations
 
 import threading
 
+from agentcore_session_pool import SessionStore
 from agentcore_session_pool.limits import Grant
 
 TTL = 30.0
 ROOM = 4  # capacity used by these tests
 ANY = float("-inf")  # a cutoff that rules nothing out
+# What every store implements. retire() was dropped (2026-12-16): the pool never called it.
+PROTOCOL = {
+    "acquire", "register", "renew", "release", "pop_draining", "stopped", "stops_due",
+    "lease_due", "reap", "mark_recreated", "flush", "snapshot",
+    "take_grant", "book_grant", "return_grant",
+}  # fmt: skip
 
 
 class StoreContract:
@@ -178,19 +185,12 @@ class StoreContract:
         self.assertIsNone(self.borrow(101, age_cutoff=50))
         self.assertEqual(self.store.pop_draining(101, ANY, 50), "old")
 
-    def test_retire_takes_a_session_out_of_lending(self):
-        self.add_free("s1")
-        self.assertTrue(self.store.retire("s1", 1))
-        self.assertFalse(self.store.retire("s1", 2))  # already on its way out
-        self.assertFalse(self.store.retire("unknown", 2))
-        self.assertIsNone(self.borrow(3))
-        self.assertEqual(self.stopping(), 1)
-
-    def test_retire_fences_off_the_current_holder(self):
-        lease = self.add("s1")
-        self.assertTrue(self.store.retire("s1", 1))
-        self.assertEqual(self.store.release(lease, 2), "stale")
-        self.assertFalse(self.store.renew(lease, 2, TTL))
+    def test_it_has_every_method_the_protocol_asks_for(self):
+        asked = {n for n, v in vars(SessionStore).items() if callable(v) and n[0] != "_"}
+        self.assertEqual(asked, PROTOCOL)  # a store writer implements exactly these
+        self.assertEqual(
+            [n for n in sorted(asked) if not callable(getattr(self.store, n, None))], []
+        )
 
     def test_flush_returns_free_sessions_and_retires_lent_ones_on_return(self):
         self.add_free("free")
@@ -238,9 +238,9 @@ class StoreContract:
         self.add_free("idle", used=0)
         self.add_free("flushed", used=5)
         self.add("expired", now=0)
-        self.add("retired", now=0)
+        retired = self.add("retired", now=0)
         self.assertEqual(self.store.reap(TTL - 1, 900).expired_leases, [])
-        self.assertTrue(self.store.retire("retired", TTL - 1))
+        self.assertEqual(self.store.release(retired, TTL - 1, retire=True), "retired")
         self.assertEqual(self.store.pop_draining(TTL, 1, ANY), "idle")
         self.assertEqual(self.store.reap(TTL, 900).expired_leases, ["expired"])
         self.assertEqual(self.store.flush(TTL), ["flushed"])

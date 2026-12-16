@@ -1054,14 +1054,14 @@ class MemoryStoreStack(unittest.TestCase):
         self.assertIsNone(store.acquire("x", 3, 60, idle_cutoff=2, age_cutoff=-1e9))
         self.assertEqual(store.snapshot(2, -1e9).draining, 1)
 
-    def test_leased_retired_or_reaped_sessions_leave_the_stack(self):
+    def test_leased_or_reaped_sessions_leave_the_stack(self):
         store = MemoryStore()
         a, b = store.register("a" * 33, "x", 0, 60, 5), store.register("b" * 33, "x", 0, 60, 5)
         store.release(a, 1)
         store.release(b, 2)
         (due,) = store.lease_due("k", 3, 60, -1e9, -1e9, due_cutoff=1.5, keep=2)
         self.assertEqual(due.session_id, a.session_id)
-        self.assertTrue(store.retire(b.session_id, 3))
+        self.assertEqual(store.reap(3, 0.5).idle_gone, [b.session_id])  # gone from mid-stack
         self.assertIsNone(store.acquire("x", 4, 60, -1e9, -1e9))
         store.release(due, 5)
         self.assertEqual(store.acquire("x", 6, 60, -1e9, -1e9).session_id, a.session_id)

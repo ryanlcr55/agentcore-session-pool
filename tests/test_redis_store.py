@@ -150,7 +150,6 @@ class SameAsMemoryStore(OnRedis, unittest.TestCase):
             self.borrow: 10,
             self.give_back: 12,
             self.renew: 2,
-            self.retire: 1,
             self.stopped: 4,
             self.recreated: 1,
             self.drain: 2,
@@ -217,10 +216,6 @@ class SameAsMemoryStore(OnRedis, unittest.TestCase):
         if self.held:
             leases = self.rng.choice(self.held)
             self.each_its_own(leases, lambda s, lease: s.renew(lease, self.now, TTL))
-
-    def retire(self):
-        session = self.some_session()
-        self.same(lambda s: s.retire(session, self.now))
 
     def stopped(self):
         session = self.some_session()
@@ -461,7 +456,6 @@ class Outage(unittest.TestCase):
             lambda: store.register("s1", "a", 0, TTL, 4),
             lambda: store.renew(lease, 0, TTL),
             lambda: store.release(lease, 0),
-            lambda: store.retire("s1", 0),
             lambda: store.pop_draining(0, ANY, ANY),
             lambda: store.stopped("s1"),
             lambda: store.stops_due(0, 30),

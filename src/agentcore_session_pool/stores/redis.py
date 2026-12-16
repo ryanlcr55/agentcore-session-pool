@@ -134,20 +134,6 @@ end
 call('ZADD', free, ARGV[3], ARGV[1])
 return 'freed'
 """,
-    # session, now -> 1 or 0
-    "retire": """
-if call('HEXISTS', holder, ARGV[1]) == 1 then
-  end_lease(ARGV[1])
-  stop_wanted(ARGV[1], ARGV[2], ARGV[2])
-  return 1
-end
-local last_used = call('ZSCORE', free, ARGV[1]) or call('ZSCORE', aged, ARGV[1])
-if not last_used then return 0 end  -- unknown, or already on its way out
-call('ZREM', free, ARGV[1])
-call('ZREM', aged, ARGV[1])
-stop_wanted(ARGV[1], last_used, ARGV[2])
-return 1
-""",
     # now, idle_cutoff, age_cutoff -> session or nil
     "pop_draining": """
 local out = call('ZPOPMIN', aged)
@@ -411,9 +397,6 @@ class RedisStore:
     def release(self, lease: Lease, now: float, retire: bool = False) -> ReleaseResult:
         result = self._run("release", lease.session_id, lease.token, _num(now), int(retire))
         return cast(ReleaseResult, _text(result))
-
-    def retire(self, session_id: str, now: float) -> bool:
-        return bool(self._run("retire", session_id, _num(now)))
 
     def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:
         got = self._run("pop_draining", _num(now), _num(idle_cutoff), _num(age_cutoff))

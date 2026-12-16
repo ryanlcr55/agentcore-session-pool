@@ -7,7 +7,7 @@ covers several sessions (reap, flush, stops_due, lease_due) may take them one at
 a time, as long as each session's own change is atomic.
 
 A session is FREE or LEASED until it leaves lending, by any of release(retire=True),
-retire, pop_draining, flush or an expired lease. From then on it is STOPPING: never
+pop_draining, flush or an expired lease. From then on it is STOPPING: never
 lent again, yet still alive at the runtime, so it keeps its slot until stopped()
 reports it gone. Every process sharing the store therefore counts the same sessions,
 and a stop its process never finished comes up again in stops_due for another to make.
@@ -100,9 +100,6 @@ class SessionStore(Protocol):
 
     def release(self, lease: Lease, now: float, retire: bool = False) -> ReleaseResult:
         """Returns 'freed', 'retired' (now STOPPING; the caller should stop it) or 'stale'."""
-
-    def retire(self, session_id: str, now: float) -> bool:
-        """FREE or LEASED -> STOPPING, whoever holds it. False if there was nothing to retire."""
 
     def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:
         """FREE -> STOPPING for one session no longer lendable, for the caller to stop.

@@ -2,7 +2,7 @@
 
 Free sessions sit on a stack in the order they were returned, so a borrow takes
 the top one in O(1) instead of scanning. Entries are never removed from the
-middle: an entry whose session has since been lent, retired or reaped is
+middle: an entry whose session has since been lent, stopped or reaped is
 stale, and is skipped when it surfaces. Each reap compacts the stack.
 """
 
@@ -130,14 +130,6 @@ class MemoryStore:
             r.state, r.owner, r.last_used_at = FREE, None, now
             self._free.append((r.token, r.session_id))
             return "freed"
-
-    def retire(self, session_id: str, now: float) -> bool:
-        with self._lock:
-            r = self._records.get(session_id)
-            if r is None or r.state == STOPPING:
-                return False
-            self._stop_wanted(r, now)
-            return True
 
     def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:
         """O(1): takes sessions found too old by acquire, then too-idle ones from the
