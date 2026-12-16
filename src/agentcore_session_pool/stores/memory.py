@@ -250,13 +250,13 @@ class MemoryStore:
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         with self._lock:
             free = draining = leased = stopping = 0
-            for r in self._records.values():
+            for sid, r in self._records.items():
                 if r.state == LEASED:
                     leased += 1
                 elif r.state == STOPPING:
                     stopping += 1
-                elif self._lendable(r, idle_cutoff, age_cutoff):
-                    free += 1
+                elif self._lendable(r, idle_cutoff, age_cutoff) and self._aged.get(sid) != r.token:
+                    free += 1  # one a borrow found too old is no longer lent, whatever its age now
                 else:
                     draining += 1
             return PoolState(free, draining, leased, stopping)

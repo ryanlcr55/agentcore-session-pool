@@ -170,6 +170,14 @@ class StoreContract:
         self.assertEqual(self.counts(), (0, 0, 0))
         self.assertEqual(self.stopping(), 1)
 
+    def test_a_session_found_too_old_stays_on_its_way_out(self):
+        self.add_free("old", created=0, used=95)
+        self.assertIsNone(self.borrow(100, age_cutoff=50))
+        self.store.mark_recreated("old", 100)  # a late report from its last holder
+        self.assertEqual(self.counts(age_cutoff=50), (0, 1, 0))  # not lent, so not lendable
+        self.assertIsNone(self.borrow(101, age_cutoff=50))
+        self.assertEqual(self.store.pop_draining(101, ANY, 50), "old")
+
     def test_retire_takes_a_session_out_of_lending(self):
         self.add_free("s1")
         self.assertTrue(self.store.retire("s1", 1))
