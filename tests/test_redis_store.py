@@ -131,6 +131,29 @@ class RedisClusterContract(StoreContract, unittest.TestCase):
 
 
 @needs_server
+class Connections(OnRedis, unittest.TestCase):
+    def test_callers_beyond_the_connection_limit_wait_for_a_connection(self):
+        # Every waiting caller is a thread calling Redis, async callers included: past the
+        # limit they must queue for a connection, not fail and fall back to cold starts.
+        store = self.new_store(max_connections=2)
+        errors = []
+
+        def call():
+            try:
+                for _ in range(20):
+                    store.snapshot(ANY, ANY)
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=call) for _ in range(16)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(errors, [])
+
+
+@needs_server
 class SameAsMemoryStore(OnRedis, unittest.TestCase):
     """The same calls, made up at random, to a MemoryStore and a RedisStore: every answer
     and every count has to match. The contract tests cover what was thought of; this

@@ -17,9 +17,10 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
+from types import TracebackType
 
+from ._aio import in_thread
 from ._fork import reset_in_forked_child
 from .background import Background
 from .config import Config
@@ -62,6 +63,59 @@ class Borrowed:
 
     def renew(self) -> bool:
         return self._pool.renew(self.lease)
+
+    async def report_async(self, cold: bool | None) -> None:
+        await self._pool.report_async(self.lease, cold)
+
+    async def renew_async(self) -> bool:
+        return await self._pool.renew_async(self.lease)
+
+
+class _Session:
+    """What pool.session() returns: `with` it, or `async with` it in a coroutine."""
+
+    def __init__(self, pool: SessionPool, timeout: float | None) -> None:
+        self._pool, self._timeout = pool, timeout
+        self._borrowed: Borrowed | None = None
+
+    def __enter__(self) -> Borrowed:
+        self._not_in_use()
+        self._borrowed = Borrowed(self._pool, self._pool.acquire(self._timeout))
+        return self._borrowed
+
+    def __exit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        b = self._finished(kind)
+        self._pool.release(b.lease, healthy=b.healthy)
+
+    async def __aenter__(self) -> Borrowed:
+        self._not_in_use()
+        self._borrowed = Borrowed(self._pool, await self._pool.acquire_async(self._timeout))
+        return self._borrowed
+
+    async def __aexit__(
+        self,
+        kind: type[BaseException] | None,
+        error: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        b = self._finished(kind)
+        await self._pool.release_async(b.lease, healthy=b.healthy)
+
+    def _not_in_use(self) -> None:
+        if self._borrowed is not None:
+            raise RuntimeError("this session block is in use: call pool.session() again")
+
+    def _finished(self, kind: type[BaseException] | None) -> Borrowed:
+        b, self._borrowed = self._borrowed, None
+        assert b is not None, "a session is returned only after it was borrowed"
+        if kind is not None:  # unknown state after an error, cancellation included
+            b.healthy = False  # don't lend it again
+        return b
 
 
 class _Blocked(enum.Enum):
@@ -190,16 +244,30 @@ class SessionPool:
             reason = f"no session free within {timeout}s (capacity {p.capacity})"
         return self._exhausted(reason)
 
-    @contextmanager
-    def session(self, timeout: float | None = None) -> Iterator[Borrowed]:
-        b = Borrowed(self, self.acquire(timeout))
-        try:
-            yield b
-        except BaseException:
-            b.healthy = False  # unknown state after an error: don't lend it again
-            raise
-        finally:
-            self.release(b.lease, healthy=b.healthy)
+    def session(self, timeout: float | None = None) -> _Session:
+        """Borrow for the length of a `with` block, or an `async with` block in a
+        coroutine. A session that leaves the block with an error, a cancellation
+        included, is not lent again."""
+        return _Session(self, timeout)
+
+    # -- the same from asyncio (see _aio: each call runs on a thread of its own) --
+    async def acquire_async(self, timeout: float | None = None) -> Lease:
+        """acquire() for a coroutine: waits without blocking the event loop. A session
+        found after the coroutine was cancelled is given back."""
+        return await in_thread(lambda: self.acquire(timeout), abandoned=self.release)
+
+    async def release_async(
+        self, lease: Lease, healthy: bool = True, cold: bool | None = None
+    ) -> None:
+        """release() for a coroutine. Made even if the coroutine is cancelled meanwhile,
+        and on the loop itself if the process can start no more threads."""
+        await in_thread(lambda: self.release(lease, healthy, cold), on_loop_if_no_thread=True)
+
+    async def renew_async(self, lease: Lease) -> bool:
+        return await in_thread(lambda: self.renew(lease), on_loop_if_no_thread=True)
+
+    async def report_async(self, lease: Lease, cold: bool | None) -> None:
+        await in_thread(lambda: self.report(lease, cold), on_loop_if_no_thread=True)
 
     @property
     def waiting(self) -> int:

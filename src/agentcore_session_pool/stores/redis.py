@@ -349,24 +349,31 @@ class RedisStore:
         name: str = "default",
         *,
         timeout_s: float = 0.5,
+        max_connections: int = 100,
         prefix: str = _PREFIX,
         server_time: bool = True,
         retry_after_s: float = 1.0,
     ) -> RedisStore:
         """A store with a client of its own, e.g. from_url("rediss://host:6379/0", "my-agent").
-        timeout_s is for connecting and for each reply. A call that fails is sent once
-        more right away, which is what a connection the server has closed needs; after
-        that the store counts as unreachable."""
+        timeout_s is for connecting, for each reply, and for a free connection. A call
+        that fails is sent once more right away, which is what a connection the server
+        has closed needs; after that the store counts as unreachable.
+        max_connections: open to Redis at once. A caller beyond it waits for one to come
+        free, up to timeout_s, instead of failing, which would count as an outage."""
         import redis
         from redis.backoff import NoBackoff
         from redis.retry import Retry
 
-        client = redis.Redis.from_url(
+        connections = redis.BlockingConnectionPool.from_url(
             url,
+            max_connections=max_connections,
+            timeout=timeout_s,
             socket_timeout=timeout_s,
             socket_connect_timeout=timeout_s,
             retry=Retry(NoBackoff(), 1),
         )
+        client = redis.Redis(connection_pool=connections)
+        client.auto_close_connection_pool = True  # closed with the client, as from_url does
         return cls(
             client, name, prefix=prefix, server_time=server_time, retry_after_s=retry_after_s
         )

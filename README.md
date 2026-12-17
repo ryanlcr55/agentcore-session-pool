@@ -97,6 +97,26 @@ runtime = BotoRuntime(
 
 區塊內拋出例外時，這個 session 會被視為狀態不明，不會再借給別人。
 
+#### 在 asyncio 裡呼叫（FastAPI、aiohttp 等）
+
+同一個 `pool.session()` 也可以用 `async with`。等 session 時不會卡住 event loop，同一個 process 裡的其他請求照常進行：
+
+```python
+async def ask(prompt: str) -> dict:
+    async with pool.session() as s:
+        body = await call_agent(s.id, prompt)  # 你自己的 async 呼叫，例如 aioboto3
+        await s.report_async(cold=body.get("cold_start"))
+        return body
+```
+
+- 也有 `await pool.acquire_async()`、`await pool.release_async(lease)`、`await s.renew_async()`、`await s.report_async(...)`。`pool.state()`、`pool.flush()` 沒有 async 版本，在 coroutine 裡呼叫會卡住 event loop 一次 store 往返。
+- 請求被取消時（例如用戶端斷線），那個 session 和拋出例外一樣不再借出。還在等 session 時就被取消的話，等到的 session 會還回池裡，不論它是在取消之前還是之後到的。
+- `contextvars`（例如 trace 或 request ID）會帶進池的操作裡。
+- 每個 `pool.session()` 只能同時用在一個區塊；重複進入會拋 `RuntimeError`。
+- 做法：每個 async 呼叫在自己的執行緒上執行池的同步操作，和同步呼叫端一樣，一個在等的呼叫佔一個執行緒。不用 event loop 的預設 executor，因為那是應用程式自己的，執行緒不多，等待中的呼叫會把它佔滿。
+- **同時在等的呼叫有上限。** process 能開的執行緒有限（macOS 約 4,000 條，Lambda 約 1,000 條，容器可能更少）：開不了執行緒時，借用會拋 `RuntimeError`，什麼都不會借走；歸還則改在 event loop 上直接做，不會掉。實測 6,000 個呼叫同時搶 20 個 session，1,885 個拿到 `RuntimeError`，池沒有漏掉任何 session。用 `pool.max_waiters` 限制同時等待的數量，超過的立刻得到 `PoolExhausted`。
+- **用 Redis 時**，`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫會排隊等連線，最多等 `timeout_s`。等太久會被當成 Redis 出錯，那次借用會改開新的 session（冷啟動）。實測 500 個呼叫搶 20 個 session，23 次（4.6%）是這樣；在等的呼叫遠多於 session 時，Python 的 GIL 會讓每次 Redis 呼叫變慢。
+
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還（在 Lambda 裡的情況見「在 AWS Lambda 裡呼叫」）。
 
 其他操作：
@@ -346,7 +366,7 @@ pool:
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
 - **還沒驗證**：同一個 session 能不能先後被不同的使用者身分（JWT、`runtimeUserId`）呼叫。對啟用使用者層級授權的 runtime，這決定了能不能使用。
-- 還沒有 async API。
+- async API 是用執行緒包起來的，不是原生 async：每個在等 session 的呼叫佔一個執行緒，Redis 的呼叫也在執行緒上做。
 
 ## 開發
 
