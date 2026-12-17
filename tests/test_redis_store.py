@@ -152,6 +152,24 @@ class Connections(OnRedis, unittest.TestCase):
             thread.join(10)
         self.assertEqual(errors, [])
 
+    def test_no_free_connection_fails_that_call_only(self):
+        # This process is busy, Redis is not down: the next caller must not be turned away.
+        store = self.new_store(max_connections=1, timeout_s=0.05)
+        connections = store._client.connection_pool
+        held = connections.get_connection()
+        with self.assertRaises(StoreUnavailable):
+            store.snapshot(ANY, ANY)
+        connections.release(held)
+        store.snapshot(ANY, ANY)  # at once, not after retry_after_s
+
+    def test_redis_down_still_turns_callers_away_for_a_moment(self):
+        store = RedisStore.from_url("redis://127.0.0.1:1/0", "nobody", timeout_s=0.05)
+        self.addCleanup(store.close)
+        with self.assertRaises(StoreUnavailable):
+            store.snapshot(ANY, ANY)
+        with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
+            store.snapshot(ANY, ANY)
+
 
 @needs_server
 class SameAsMemoryStore(OnRedis, unittest.TestCase):

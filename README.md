@@ -115,7 +115,7 @@ async def ask(prompt: str) -> dict:
 - 每個 `pool.session()` 只能同時用在一個區塊；重複進入會拋 `RuntimeError`。
 - 做法：每個 async 呼叫在自己的執行緒上執行池的同步操作，和同步呼叫端一樣，一個在等的呼叫佔一個執行緒。不用 event loop 的預設 executor，因為那是應用程式自己的，執行緒不多，等待中的呼叫會把它佔滿。
 - **同時在等的呼叫有上限。** process 能開的執行緒有限（macOS 約 4,000 條，Lambda 約 1,000 條，容器可能更少）：開不了執行緒時，借用會拋 `RuntimeError`，什麼都不會借走；歸還則改在 event loop 上直接做，不會掉。實測 6,000 個呼叫同時搶 20 個 session，1,885 個拿到 `RuntimeError`，池沒有漏掉任何 session。用 `pool.max_waiters` 限制同時等待的數量，超過的立刻得到 `PoolExhausted`。
-- **用 Redis 時**，`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫會排隊等連線，最多等 `timeout_s`。等太久會被當成 Redis 出錯，那次借用會改開新的 session（冷啟動）。實測 500 個呼叫搶 20 個 session，23 次（4.6%）是這樣；在等的呼叫遠多於 session 時，Python 的 GIL 會讓每次 Redis 呼叫變慢。
+- **用 Redis 時**，`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`。等不到只算那一次呼叫失敗（那次借用改開新 session，會冷啟動），不會把 Redis 當成斷線而影響其他呼叫。實測 500 個呼叫搶 20 個 session，沒有任何一次等不到；2,000 個搶 20 個（每個 session 有 100 個在等）時有 825 次，這種比例請用 `pool.max_waiters` 擋下來，或把 `capacity` 調大。
 
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還（在 Lambda 裡的情況見「在 AWS Lambda 裡呼叫」）。
 

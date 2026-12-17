@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from queue import Empty, LifoQueue
 from typing import Any, Protocol, cast
 
 from ..limits import Grant
@@ -295,6 +296,25 @@ class _Client(Protocol):
     def close(self) -> None: ...
 
 
+class _AllConnectionsBusy(Exception):
+    """from_url's connections all stayed in use for timeout_s: this process is busy, Redis
+    is not down, so only the call that waited fails."""
+
+
+class _ConnectionQueue(LifoQueue[Any]):
+    """The free connections of from_url's pool. A wait that runs out raises
+    _AllConnectionsBusy, which redis-py would otherwise report as a ConnectionError,
+    the same as a Redis that cannot be reached."""
+
+    def get(self, block: bool = True, timeout: float | None = None) -> Any:
+        try:
+            return super().get(block, timeout)
+        except Empty:
+            if block:
+                raise _AllConnectionsBusy("no free connection to redis") from None
+            raise
+
+
 class RedisStore:
     shared = True
 
@@ -359,7 +379,8 @@ class RedisStore:
         that fails is sent once more right away, which is what a connection the server
         has closed needs; after that the store counts as unreachable.
         max_connections: open to Redis at once. A caller beyond it waits for one to come
-        free, up to timeout_s, instead of failing, which would count as an outage."""
+        free, up to timeout_s. If none does, that call fails but the store does not count
+        as unreachable: the process is busy, Redis is not down."""
         import redis
         from redis.backoff import NoBackoff
         from redis.retry import Retry
@@ -368,6 +389,7 @@ class RedisStore:
             url,
             max_connections=max_connections,
             timeout=timeout_s,
+            queue_class=_ConnectionQueue,
             socket_timeout=timeout_s,
             socket_connect_timeout=timeout_s,
             retry=Retry(NoBackoff(), 1),
@@ -393,6 +415,8 @@ class RedisStore:
             self._try_again_at = now + self._retry_after_s
         try:
             reply = self._scripts[method](keys=self._keys, args=args)
+        except _AllConnectionsBusy as error:  # not unreachable: the others go on
+            raise StoreUnavailable(f"redis: {error}") from error
         except self._error as error:
             gone = isinstance(error, self._unreachable)  # any other error is an answer
             self._unreachable_because = str(error)
