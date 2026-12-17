@@ -27,7 +27,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from agentcore_session_pool import Lease, MemoryStore, PoolState, StoreUnavailable
+from agentcore_session_pool import Lease, MemoryStore, PoolState, StoreBusy, StoreUnavailable
 from store_contract import StoreContract
 from support import REAL_TIME, Clock, make
 
@@ -161,6 +161,33 @@ class Connections(OnRedis, unittest.TestCase):
             store.snapshot(ANY, ANY)
         connections.release(held)
         store.snapshot(ANY, ANY)  # at once, not after retry_after_s
+
+    def test_a_return_does_not_queue_behind_borrows(self):
+        # A return is what frees a session: with every connection taken by callers who
+        # want one, it must still get through, or they all wait longer still.
+        store = self.new_store(max_connections=2, timeout_s=0.05)
+        lease = store.register("s-1", "me", 1000.0, 60.0, 10)
+        connections = store._client.connection_pool
+        held = [connections.get_connection(), connections.get_connection()]
+        self.addCleanup(lambda: [connections.release(c) for c in held])
+        with self.assertRaises(StoreBusy):
+            store.snapshot(ANY, ANY)
+        self.assertEqual(store.release(lease, 1001.0), "freed")
+        store.stopped("s-2")  # also gives a place back
+
+    def test_closing_the_store_closes_the_returns_connections_too(self):
+        store = self.new_store()
+        store.release(store.register("s-1", "me", 1000.0, 60.0, 10), 1001.0)
+        returns = store._returns_client.connection_pool
+        opened = [c for c in returns._connections if c is not None]
+        self.assertTrue(opened)
+        store.close()
+        self.assertTrue(all(c._sock is None for c in opened))
+
+    def test_a_store_given_its_own_client_returns_on_it(self):
+        store = RedisStore(self.client, uuid.uuid4().hex[:8], prefix=self.prefix)
+        lease = store.register("s-1", "me", 1000.0, 60.0, 10)
+        self.assertEqual(store.release(lease, 1001.0), "freed")
 
     def test_redis_down_still_turns_callers_away_for_a_moment(self):
         store = RedisStore.from_url("redis://127.0.0.1:1/0", "nobody", timeout_s=0.05)

@@ -115,7 +115,7 @@ async def ask(prompt: str) -> dict:
 - 每個 `pool.session()` 只能同時用在一個區塊；重複進入會拋 `RuntimeError`。
 - 做法：每個 async 呼叫在自己的執行緒上執行池的同步操作，和同步呼叫端一樣，一個在等的呼叫佔一個執行緒。不用 event loop 的預設 executor，因為那是應用程式自己的，執行緒不多，等待中的呼叫會把它佔滿。
 - **同時在等的呼叫有上限。** process 能開的執行緒有限（macOS 約 4,000 條，Lambda 約 1,000 條，容器可能更少）：開不了執行緒時，借用會拋 `RuntimeError`，什麼都不會借走；歸還則改在 event loop 上直接做，不會掉。實測 6,000 個呼叫同時搶 20 個 session，1,885 個拿到 `RuntimeError`，池沒有漏掉任何 session。用 `pool.max_waiters` 限制同時等待的數量，超過的立刻得到 `PoolExhausted`。
-- **用 Redis 時**，同一個 process 裡在等的呼叫輪流問 Redis：同一時間只有一個在問，其他的在本機等，有 session 還回來時一個叫一個馬上去借。所以等待的呼叫再多，對 Redis 的請求也幾乎不變（沒輪到的呼叫每 2.5–5 秒才自己再確認一次）。`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`；等不到時，那次借用照池的規則繼續等（和池滿一樣），不會改開新 session，也不會把 Redis 當成斷線。實測 2,000 個呼叫搶 20 個 session：4.5 秒內全部借到，沒有冷啟動、沒有逾時（改之前要 33 秒，有 825 次冷啟動）。
+- **用 Redis 時**，同一個 process 裡在等的呼叫輪流問 Redis：同一時間只有一個在問，其他的在本機等，有 session 還回來時一個叫一個馬上去借。所以等待的呼叫再多，對 Redis 的請求也幾乎不變（沒輪到的呼叫每 2.5–5 秒才自己再確認一次）。`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`；等不到時，那次借用照池的規則繼續等（和池滿一樣），不會改開新 session，也不會把 Redis 當成斷線。另外保留 `max_connections` 的十分之一（至少 2 條）專給歸還用：歸還才會空出 session，不能排在借用後面（實測 Redis 變慢、只有 4 條連線時，成功借到的次數因此多了 1.8 倍）。自己建立 client 時，可以用 `RedisStore(client, returns_client=...)` 做同樣的事。實測 2,000 個呼叫搶 20 個 session：4.5 秒內全部借到，沒有冷啟動、沒有逾時（改之前要 33 秒，有 825 次冷啟動）。
 
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還（在 Lambda 裡的情況見「在 AWS Lambda 裡呼叫」）。
 

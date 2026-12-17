@@ -296,6 +296,9 @@ class _Client(Protocol):
     def close(self) -> None: ...
 
 
+_RETURNS = frozenset({"release", "stopped"})  # calls that give a place back
+
+
 class _AllConnectionsBusy(Exception):
     """from_url's connections all stayed in use for timeout_s: this process is busy, Redis
     is not down, so only the call that waited fails."""
@@ -323,6 +326,7 @@ class RedisStore:
         client: _Client,
         name: str = "default",
         *,
+        returns_client: _Client | None = None,
         prefix: str = _PREFIX,
         server_time: bool = True,
         retry_after_s: float = 1.0,
@@ -331,6 +335,11 @@ class RedisStore:
         than one shard. Give it timeouts, and no more than one retry: left to its
         defaults redis.Redis(host=...) spends several seconds on a server that is
         down before it gives up. from_url() makes one that gives up quickly.
+        returns_client: a second client, with connections of its own, for the calls that
+        give a place back (release, stopped). Under load they then never queue behind
+        borrows for a connection: a return is what frees a session for the callers
+        waiting, so a return held up makes every one of them wait longer. from_url()
+        keeps a tenth as many connections as max_connections, at least 2, for them.
         name: the pool. Processes with the same name on the same Redis share its
         sessions, so use one name per runtime endpoint.
         server_time: time new sessions and the keepers' lead by Redis's clock, which
@@ -344,9 +353,13 @@ class RedisStore:
         if any(brace in prefix + name for brace in "{}"):
             raise ValueError("prefix and name can't contain { or }: they mark the hash tag")
         self._client = client
+        self._returns_client = client if returns_client is None else returns_client
         self._keys = [f"{prefix}:{{{name}}}:{part}" for part in _PARTS]
         self._scripts = {
-            method: client.register_script(_SHARED + body) for method, body in _SCRIPTS.items()
+            method: (self._returns_client if method in _RETURNS else client).register_script(
+                _SHARED + body
+            )
+            for method, body in _SCRIPTS.items()
         }
         self._server_time = server_time
         self._retry_after_s = retry_after_s
@@ -380,30 +393,41 @@ class RedisStore:
         has closed needs; after that the store counts as unreachable.
         max_connections: open to Redis at once. A caller beyond it waits for one to come
         free, up to timeout_s. If none does, that call fails but the store does not count
-        as unreachable: the process is busy, Redis is not down."""
+        as unreachable: the process is busy, Redis is not down. A tenth as many more, at
+        least 2, are kept for returns (see returns_client)."""
         import redis
         from redis.backoff import NoBackoff
         from redis.retry import Retry
 
-        connections = redis.BlockingConnectionPool.from_url(
-            url,
-            max_connections=max_connections,
-            timeout=timeout_s,
-            queue_class=_ConnectionQueue,
-            socket_timeout=timeout_s,
-            socket_connect_timeout=timeout_s,
-            retry=Retry(NoBackoff(), 1),
-        )
-        client = redis.Redis(connection_pool=connections)
-        client.auto_close_connection_pool = True  # closed with the client, as from_url does
+        def client_of(connections: int) -> Any:
+            pool = redis.BlockingConnectionPool.from_url(
+                url,
+                max_connections=connections,
+                timeout=timeout_s,
+                queue_class=_ConnectionQueue,
+                socket_timeout=timeout_s,
+                socket_connect_timeout=timeout_s,
+                retry=Retry(NoBackoff(), 1),
+            )
+            client = redis.Redis(connection_pool=pool)
+            client.auto_close_connection_pool = True  # closed with the client
+            return client
+
         return cls(
-            client, name, prefix=prefix, server_time=server_time, retry_after_s=retry_after_s
+            client_of(max_connections),
+            name,
+            returns_client=client_of(max(2, max_connections // 10)),
+            prefix=prefix,
+            server_time=server_time,
+            retry_after_s=retry_after_s,
         )
 
     def close(self) -> None:
-        """Close the client's connections: for a store made by from_url, whose client
+        """Close the clients' connections: for a store made by from_url, whose clients
         nothing else holds."""
         self._client.close()
+        if self._returns_client is not self._client:
+            self._returns_client.close()
 
     def _run(self, method: str, *args: str | int) -> Any:
         try_again_at = self._try_again_at
