@@ -18,6 +18,7 @@ from agentcore_session_pool import (
     Keeper,
     MemoryStore,
     PoolExhausted,
+    StoreBusy,
     StoreUnavailable,
     from_dict,
 )
@@ -768,6 +769,223 @@ class SharedStore(MemoryStore):
     """Stands in for a store that other processes use too."""
 
     shared = True
+
+
+class CountingSharedStore(SharedStore):
+    def __init__(self):
+        super().__init__()
+        self.acquires = 0
+
+    def acquire(self, *args):
+        self.acquires += 1
+        return super().acquire(*args)
+
+
+class BusyStore(unittest.TestCase):
+    """A store that answers it is too busy for now (all connections in use, throttled):
+    the pool is loaded, the store is not down, so the pool's own rules still hold."""
+
+    def busy_for(self, calls):
+        class Busy(SharedStore):
+            left = calls
+
+            def acquire(self, *args):
+                if self.left:
+                    self.left -= 1
+                    raise StoreBusy("no free connection")
+                return super().acquire(*args)
+
+        return Busy()
+
+    def test_a_caller_waits_rather_than_being_given_a_cold_start(self):
+        store = self.busy_for(0)
+        pool, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        pool.release(pool.try_acquire())
+        store.left = 3
+        lease = pool.acquire(timeout=2)
+        self.assertTrue(lease.managed and lease.reused)
+        self.assertEqual(pool.stats.overflow, 0)
+
+    def test_still_busy_at_the_deadline_is_exhausted(self):
+        pool, _, _ = make(store=self.busy_for(10**6), clock=REAL_TIME)
+        with self.assertRaisesRegex(PoolExhausted, "busy"):
+            pool.acquire(timeout=0.1)
+        overflowing, _, _ = make(
+            store=self.busy_for(10**6), clock=REAL_TIME, pool={"on_exhausted": "overflow"}
+        )
+        self.assertFalse(overflowing.acquire(timeout=0.1).managed)
+
+    def test_with_no_waiting_allowed_it_is_exhausted_at_once(self):
+        pool, _, _ = make(store=self.busy_for(10**6), pool={"max_waiters": 0})
+        with self.assertRaises(PoolExhausted):
+            pool.acquire()
+
+    def test_a_busy_store_is_logged_as_busy_not_as_an_outage(self):
+        pool, _, _ = make(store=self.busy_for(10**6), clock=REAL_TIME)
+        with (
+            self.assertLogs("agentcore_session_pool.pool", "WARNING") as logs,
+            contextlib.suppress(PoolExhausted),
+        ):
+            pool.acquire(timeout=0.05)
+        text = "\n".join(logs.output)
+        self.assertIn("busy", text)
+        self.assertNotIn("given new sessions", text)
+
+
+class OnePollerPerProcess(unittest.TestCase):
+    """Waiters in one process take turns asking a shared store: one asks, the others
+    sleep until a release here or until it is their turn. A thousand waiting callers
+    must not mean a thousand callers polling Redis."""
+
+    def test_many_waiters_ask_the_store_about_as_often_as_one(self):
+        store = CountingSharedStore()
+        pool, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        held = pool.acquire()
+
+        def wait():
+            with contextlib.suppress(PoolExhausted):
+                pool.acquire(timeout=1.0)
+
+        waiters = [threading.Thread(target=wait) for _ in range(50)]
+        for thread in waiters:
+            thread.start()
+        until(lambda: pool.waiting == 50)
+        store.acquires = 0
+        time.sleep(0.5)
+        polls = store.acquires
+        for thread in waiters:
+            thread.join(5)
+        pool.release(held)
+        # One poller backing off from 25 ms asks some 10 times in half a second; fifty
+        # waiters each polling asked hundreds of times.
+        self.assertLess(polls, 30)
+
+    def test_a_session_returned_by_another_process_is_found_soon(self):
+        store = SharedStore()
+        here, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        there, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        held = there.acquire()
+        got = []
+        waiters = [
+            threading.Thread(target=lambda: got.append(here.acquire(timeout=5))) for _ in range(20)
+        ]
+        for thread in waiters:
+            thread.start()
+        until(lambda: here.waiting == 20)
+        time.sleep(0.6)  # the poller has backed off as far as it goes
+        returned = time.monotonic()
+        there.release(held)  # nothing in this process hears of it
+        self.assertTrue(until(lambda: got, timeout=2))
+        self.assertLess(time.monotonic() - returned, 0.3)
+        while len(got) < 20:  # pass it on, so every waiter ends
+            n = len(got)
+            here.release(got[-1])
+            self.assertTrue(until(lambda n=n: len(got) > n, timeout=2))
+        for thread in waiters:
+            thread.join(5)
+
+    def test_when_the_poller_gives_up_another_waiter_takes_over(self):
+        store = SharedStore()
+        here, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        there, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        held = there.acquire()
+        got = []
+
+        def short():
+            with contextlib.suppress(PoolExhausted):
+                here.acquire(timeout=0.1)
+
+        impatient = threading.Thread(target=short)
+        impatient.start()  # first in: the poller
+        until(lambda: here.waiting == 1)
+        patient = threading.Thread(target=lambda: got.append(here.acquire(timeout=5)))
+        patient.start()
+        impatient.join(5)
+        time.sleep(0.2)
+        returned = time.monotonic()
+        there.release(held)
+        self.assertTrue(until(lambda: got, timeout=2))
+        self.assertLess(time.monotonic() - returned, 0.3)  # not the 1 s safety net
+        patient.join(5)
+
+    def test_many_sessions_returned_at_once_elsewhere_are_all_found_soon(self):
+        # Whoever finds one tells the next waiter to look at once: there may be more.
+        store = SharedStore()
+        here, _, _ = make(capacity=20, store=store, clock=REAL_TIME)
+        there, _, _ = make(capacity=20, store=store, clock=REAL_TIME)
+        held = [there.acquire() for _ in range(20)]
+        got = []
+
+        def wait():
+            with contextlib.suppress(PoolExhausted):
+                got.append(here.acquire(timeout=3))
+
+        waiters = [threading.Thread(target=wait) for _ in range(50)]
+        for thread in waiters:
+            thread.start()
+        until(lambda: here.waiting == 50)
+        time.sleep(0.3)
+        returned = time.monotonic()
+        for lease in held:
+            there.release(lease)
+        self.assertTrue(until(lambda: len(got) == 20, timeout=3))
+        self.assertLess(time.monotonic() - returned, 0.3)
+        for i in range(50):  # pass them on, so every waiter ends
+            here.release(got[i])
+            self.assertTrue(until(lambda i=i: len(got) >= min(50, 21 + i), timeout=2))
+        for thread in waiters:
+            thread.join(5)
+
+    def test_waiters_fall_back_soon_once_the_store_is_found_down(self):
+        # One caller learns the store is down: the others must not sleep on for a second.
+        class GoesDown(SharedStore):
+            down = False
+
+            def acquire(self, *args):
+                if self.down:
+                    raise StoreUnavailable("redis is down")
+                return super().acquire(*args)
+
+        store = GoesDown()
+        pool, _, _ = make(capacity=1, store=store, clock=REAL_TIME)
+        pool.acquire()
+        got = []
+        waiters = [
+            threading.Thread(target=lambda: got.append(pool.acquire(timeout=5))) for _ in range(20)
+        ]
+        for thread in waiters:
+            thread.start()
+        until(lambda: pool.waiting == 20)
+        time.sleep(0.3)
+        down = time.monotonic()
+        store.down = True
+        self.assertTrue(until(lambda: len(got) == 20, timeout=5))
+        self.assertLess(time.monotonic() - down, 0.2)
+        self.assertFalse(any(lease.managed for lease in got))
+        for thread in waiters:
+            thread.join(5)
+
+
+class StoreTroubleIsLoggedForWhatItIs(unittest.TestCase):
+    def test_an_outage_right_after_busy_calls_is_reported_as_an_outage(self):
+        class Trouble(SharedStore):
+            error = StoreBusy("no free connection")
+
+            def acquire(self, *args):
+                raise self.error
+
+        store = Trouble()
+        pool, _, _ = make(store=store, pool={"max_waiters": 0})
+        with self.assertLogs("agentcore_session_pool.pool", "WARNING") as logs:
+            with contextlib.suppress(PoolExhausted):
+                pool.acquire()
+            store.error = StoreUnavailable("redis is down")
+            pool.acquire()
+        text = "\n".join(logs.output)
+        self.assertIn("too busy", text)
+        self.assertIn("redis is down", text)
+        self.assertIn("given new sessions", text)
+        self.assertIn("max_connections", text)  # what to change for a busy store
 
 
 class NewSessionRateAcrossPools(unittest.TestCase):

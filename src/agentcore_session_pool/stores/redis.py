@@ -40,7 +40,7 @@ from queue import Empty, LifoQueue
 from typing import Any, Protocol, cast
 
 from ..limits import Grant
-from .base import Lease, PoolState, ReapResult, ReleaseResult, StoreUnavailable
+from .base import Lease, PoolState, ReapResult, ReleaseResult, StoreBusy, StoreUnavailable
 
 _PREFIX = "agentcore-session-pool"
 _monotonic = time.monotonic  # what "try again in a moment" is timed by
@@ -416,7 +416,7 @@ class RedisStore:
         try:
             reply = self._scripts[method](keys=self._keys, args=args)
         except _AllConnectionsBusy as error:  # not unreachable: the others go on
-            raise StoreUnavailable(f"redis: {error}") from error
+            raise StoreBusy(f"redis: {error}") from error
         except self._error as error:
             gone = isinstance(error, self._unreachable)  # any other error is an answer
             self._unreachable_because = str(error)

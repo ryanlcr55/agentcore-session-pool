@@ -27,16 +27,19 @@ from .config import Config
 from .limits import Grant, limiter
 from .metrics import Stats
 from .runtime import RuntimeClient
-from .stores import Lease, MemoryStore, PoolState, SessionStore, StoreUnavailable
+from .stores import Lease, MemoryStore, PoolState, SessionStore, StoreBusy, StoreUnavailable
 
 _log = logging.getLogger(__name__)
 
-# A waiter re-checks a shared store this soon, doubling up to POLL_MAX_S, because the
-# release may happen in another process. A process-local store needs no polling: every
-# release comes through notify(). LOCAL_RECHECK_S is only a safety net there.
+# A shared store is polled for releases made in other processes: by one waiter per
+# process at a time (the others sleep until a release here or their turn), this soon,
+# doubling up to POLL_MAX_S. A process-local store needs no polling: every release comes
+# through notify(). LOCAL_RECHECK_S is only a safety net there, and NOT_POLLING_RECHECK_S
+# for the waiters on a shared store whose turn it is not.
 POLL_MIN_S = 0.025
-POLL_MAX_S = 0.5
+POLL_MAX_S = 0.1
 LOCAL_RECHECK_S = 1.0
+NOT_POLLING_RECHECK_S = 5.0
 SATURATED_CALLBACK_EVERY_S = 1.0
 STOP_RETRY_S = 30.0  # a stop not confirmed after this long is made again, by any process
 STORE_WARNING_EVERY_S = 30.0  # a store that keeps failing is reported this often
@@ -121,6 +124,7 @@ class _Session:
 class _Blocked(enum.Enum):
     FULL = "full"  # every slot is taken
     RATE = "rate"  # a new session would be allowed, but not this soon
+    BUSY = "busy"  # the store is up but could not take the call in time
 
 
 class SessionPool:
@@ -180,6 +184,7 @@ class SessionPool:
         self._booking_on_its_way = False  # a waiter is asking the limiter for it
         self._booking_due = 0.0  # time.monotonic() at which it may be used
         self._alarm_for: Grant | None = None  # the booking a parked waiter sleeps towards
+        self._poller: object | None = None  # the waiter whose turn it is to poll the store
         self._stops_lock = threading.Lock()
         self._stops_under_way: set[str] = set()  # queued or running in this process
         self._stop_errors_unreported = 0
@@ -189,8 +194,9 @@ class SessionPool:
         self._returns_owed: deque[tuple[Lease, float, bool]] = deque()
         self._settling_queued = False
         self._store_warning_lock = threading.Lock()
-        self._store_errors_unreported = 0
-        self._last_store_warning = -math.inf
+        # Per kind of trouble, busy or down, so that one does not hide the other.
+        self._store_errors_unreported = {False: 0, True: 0}
+        self._last_store_warning = {False: -math.inf, True: -math.inf}
         self._housekeeping_lock = threading.Lock()
         self._housekeeping_queued = False
         self._callback_lock = threading.Lock()
@@ -214,7 +220,8 @@ class SessionPool:
     # -- borrow -----------------------------------------------------------
     def try_acquire(self, count_saturation: bool = True) -> Lease | None:
         """Non-blocking. None means nothing is free and no new session may start now
-        (the pool is full, or pool.max_new_sessions_per_s says not yet)."""
+        (the pool is full, or pool.max_new_sessions_per_s says not yet), or the store
+        was too busy to say (StoreBusy)."""
         got = self._attempt(count_saturation)
         return got if isinstance(got, Lease) else None
 
@@ -240,6 +247,8 @@ class SessionPool:
         self.stats.inc("exhausted")
         if got is _Blocked.RATE:
             reason = f"no session free and no new one allowed within {timeout}s"
+        elif got is _Blocked.BUSY:
+            reason = f"the session store stayed too busy to answer for {timeout}s"
         else:
             reason = f"no session free within {timeout}s (capacity {p.capacity})"
         return self._exhausted(reason)
@@ -472,11 +481,17 @@ class SessionPool:
                         self.stats.inc("rate_limited")
                     return _Blocked.RATE
             lease = self._register_or_evict(now, idle_cut, age_cut)
+        except StoreBusy as error:  # loaded, not cut off: wait as if the pool were full
+            self._store_failed(error)
+            if grant:
+                self._give_back(grant)
+            return _Blocked.BUSY
         except StoreUnavailable as error:
             # The pool must never become a single point of failure: degrade to "no pool".
             self._store_failed(error)
             if grant:
                 self._give_back(grant)
+            self.notify(everyone=True)  # those waiting fall back too, not at their next poll
             return self._unmanaged(now)
         if lease:
             self.stats.inc("created")
@@ -490,19 +505,35 @@ class SessionPool:
         """Retry until deadline: on each release in this process (one waiter per
         release), when the waiters' booked new-session grant comes due (one waiter),
         and on a backoff poll for releases in other processes."""
+        me = object()  # for taking turns at polling a shared store
         poll = POLL_MIN_S if self._shared_store else LOCAL_RECHECK_S
-        got = self._attempt(count=False)  # once more: a release may have come before we joined
-        while not isinstance(got, Lease):
-            now = time.monotonic()
-            if now >= deadline:
-                break
-            if got is _Blocked.RATE:
-                self._book()
-            grant = self._park(min(deadline, now + poll * random.uniform(0.5, 1.0)))  # jitter
+        try:
+            got = self._attempt(count=False)  # once more: a release may have come first
+            while not isinstance(got, Lease):
+                now = time.monotonic()
+                if now >= deadline:
+                    break
+                if got is _Blocked.RATE:
+                    self._book()
+                jittered = poll * random.uniform(0.5, 1.0)
+                if self._shared_store:
+                    grant, polled = self._park(deadline, poll_s=jittered, me=me)
+                    if polled:
+                        poll = min(poll * 2, POLL_MAX_S)
+                else:
+                    grant, _ = self._park(min(deadline, now + jittered))
+                got = self._use_booking(grant) if grant else self._attempt(count=False)
+            return got
+        finally:
             if self._shared_store:
-                poll = min(poll * 2, POLL_MAX_S)
-            got = self._use_booking(grant) if grant else self._attempt(count=False)
-        return got
+                with self._cond:
+                    if self._poller is me:
+                        self._poller = None
+                        self._cond.notify()  # a parked waiter takes over the polling
+                if isinstance(got, Lease) and got.managed:
+                    # Found one: there may be more, returned elsewhere at the same time.
+                    # The next waiter looks at once, and so on until one finds nothing.
+                    self.notify()
 
     def _book(self) -> None:
         """Book the waiters' next new-session grant, unless they have one. One booking
@@ -535,29 +566,47 @@ class SessionPool:
             if not full and self._waiting > 1:
                 self._book()  # others still wait for a new session: keep the line moving
 
-    def _park(self, until: float) -> Grant | None:
+    def _park(
+        self, until: float, poll_s: float | None = None, me: object = None
+    ) -> tuple[Grant | None, bool]:
         """Sleep until a release, until `until`, or until the booked grant is due.
-        Returns the grant if it is ours to use. Only one parked waiter times its sleep
-        to a booking (keeps its alarm); when it leaves, another takes that over."""
+        Returns the grant if it is ours to use, and whether we woke to poll. Only one
+        parked waiter times its sleep to a booking (keeps its alarm), and with poll_s
+        (a shared store) only one, `me` while it is our turn, wakes after poll_s to poll;
+        when either leaves, another takes that over."""
         with self._cond:
             kept: Grant | None = None  # the booking whose alarm we keep
+            # Not our turn to poll: look again after a while all the same, in case a
+            # hand-over went missing; spread out, so that waiters don't look all at once.
+            recheck_at = time.monotonic() + NOT_POLLING_RECHECK_S * random.uniform(0.5, 1.0)
+            poll_at: float | None = None
             try:
                 while True:
                     now = time.monotonic()
                     if self._permits:
                         self._permits -= 1
-                        return None
+                        return None, False
                     booking = self._booking
                     if booking is not None and now >= self._booking_due:
                         self._booking = None
-                        return booking
+                        return booking, False
                     wake = until
+                    if poll_s is not None:
+                        if self._poller is None:
+                            self._poller = me  # our turn to poll
+                        if self._poller is me:
+                            poll_at = now + poll_s if poll_at is None else poll_at
+                            if now >= poll_at:
+                                return None, True
+                            wake = min(wake, poll_at)
+                        else:
+                            wake = min(wake, recheck_at)
                     if booking is not None and self._alarm_for is not booking:
                         self._alarm_for = kept = booking  # nobody times this one yet
                     if booking is not None and kept is booking:
                         wake = min(wake, self._booking_due)
                     if wake <= now:
-                        return None
+                        return None, False
                     self._cond.wait(wake - now)
             finally:
                 if kept is not None and self._alarm_for is kept:
@@ -668,12 +717,24 @@ class SessionPool:
         else tells an operator that the pool has stopped pooling."""
         self.stats.inc("store_errors")
         now = self._elapsed()
+        busy = isinstance(error, StoreBusy)
         with self._store_warning_lock:
-            self._store_errors_unreported += 1
-            if 0 <= now - self._last_store_warning < STORE_WARNING_EVERY_S:
+            self._store_errors_unreported[busy] += 1
+            if 0 <= now - self._last_store_warning[busy] < STORE_WARNING_EVERY_S:
                 return
-            failed, self._store_errors_unreported = self._store_errors_unreported, 0
-            self._last_store_warning = now
+            failed = self._store_errors_unreported[busy]
+            self._store_errors_unreported[busy] = 0
+            self._last_store_warning[busy] = now
+        if busy:
+            _log.warning(
+                "the session store was too busy for %d call(s); latest: %s. Borrows wait "
+                "as for a full pool and returns are made again later. Give the store more "
+                "room (for RedisStore.from_url: max_connections, timeout_s) or let fewer "
+                "callers wait at once (pool.max_waiters)",
+                failed,
+                error,
+            )
+            return
         _log.warning(
             "the session store failed %d call(s); latest error: %s. Meanwhile callers "
             "are given new sessions, each a cold start, and returned ones are not reused",

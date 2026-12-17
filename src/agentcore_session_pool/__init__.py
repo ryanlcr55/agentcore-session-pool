@@ -10,6 +10,7 @@ from .stores import (
     PoolState,
     RedisStore,
     SessionStore,
+    StoreBusy,
     StoreUnavailable,
 )
 
@@ -29,6 +30,7 @@ __all__ = [
     "RuntimeClient",
     "SessionPool",
     "SessionStore",
+    "StoreBusy",
     "StoreUnavailable",
     "__version__",
     "from_dict",

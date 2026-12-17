@@ -115,7 +115,7 @@ async def ask(prompt: str) -> dict:
 - 每個 `pool.session()` 只能同時用在一個區塊；重複進入會拋 `RuntimeError`。
 - 做法：每個 async 呼叫在自己的執行緒上執行池的同步操作，和同步呼叫端一樣，一個在等的呼叫佔一個執行緒。不用 event loop 的預設 executor，因為那是應用程式自己的，執行緒不多，等待中的呼叫會把它佔滿。
 - **同時在等的呼叫有上限。** process 能開的執行緒有限（macOS 約 4,000 條，Lambda 約 1,000 條，容器可能更少）：開不了執行緒時，借用會拋 `RuntimeError`，什麼都不會借走；歸還則改在 event loop 上直接做，不會掉。實測 6,000 個呼叫同時搶 20 個 session，1,885 個拿到 `RuntimeError`，池沒有漏掉任何 session。用 `pool.max_waiters` 限制同時等待的數量，超過的立刻得到 `PoolExhausted`。
-- **用 Redis 時**，`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`。等不到只算那一次呼叫失敗（那次借用改開新 session，會冷啟動），不會把 Redis 當成斷線而影響其他呼叫。實測 500 個呼叫搶 20 個 session，沒有任何一次等不到；2,000 個搶 20 個（每個 session 有 100 個在等）時有 825 次，這種比例請用 `pool.max_waiters` 擋下來，或把 `capacity` 調大。
+- **用 Redis 時**，同一個 process 裡在等的呼叫輪流問 Redis：同一時間只有一個在問，其他的在本機等，有 session 還回來時一個叫一個馬上去借。所以等待的呼叫再多，對 Redis 的請求也幾乎不變（沒輪到的呼叫每 2.5–5 秒才自己再確認一次）。`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`；等不到時，那次借用照池的規則繼續等（和池滿一樣），不會改開新 session，也不會把 Redis 當成斷線。實測 2,000 個呼叫搶 20 個 session：4.5 秒內全部借到，沒有冷啟動、沒有逾時（改之前要 33 秒，有 825 次冷啟動）。
 
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還（在 Lambda 裡的情況見「在 AWS Lambda 裡呼叫」）。
 
@@ -203,9 +203,9 @@ pool = SessionPool(cfg, runtime, store=store)
 
 - **同一個 Redis 上 `name` 相同的 process 共用一個池。** `capacity` 與 `max_new_sessions_per_s` 變成所有 process 加起來的上限。一個 runtime endpoint 用一個 `name`。
 - **不會重複借出。** 每個操作是一段 Lua script，Redis 會一次執行完，兩個 process 不會借到同一個 session。持有者當掉時，其他任何一個 process 都會在租約到期後收回並停掉那個 session。
-- **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
+- **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。Redis 有回應、只是連線都在用時不算連不上：借用照池的規則等待（自己寫 store 時，這種情況拋 `StoreBusy`）。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
 - **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
-- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
+- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。Redis 太忙（連線都在用）另外寫一行，借用這時是等待、不是冷啟動；也計入 `store_errors`。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
 - **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
 - **保溫。** 每個 process 都可以啟動 `Keeper`，同一時間只有一個在做事，負責權記在 Redis，用 Redis 的時鐘計時。serverless 用上面「保溫」的 Terraform 範例。
 - **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。
@@ -354,6 +354,7 @@ pool:
 | 過期的持有者回來歸還或續約 | 以 fencing token 拒絕 |
 | 重複使用的 session 回報冷啟動 | 計入 `false_warm`（假熱） |
 | Store 連不上 | 直接給一個新的 session ID，池不會變成單點故障 |
+| Store 太忙（`StoreBusy`，例如連線都在用） | 和池滿一樣等待；store 沒有壞，池的上限照樣有效 |
 
 縮容不需要另外的演算法：LIFO 讓流量集中在少數幾個 session 上，多出來的 session 會自然閒置到逾時，由 AWS 回收。
 

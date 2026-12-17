@@ -38,6 +38,13 @@ class StoreUnavailable(Exception):
     """The backing store can't be reached. The pool falls back to a fresh session."""
 
 
+class StoreBusy(StoreUnavailable):
+    """The store is up but could not take this call in time: all connections in use,
+    throttled. The pool is loaded, not cut off, so a borrow keeps waiting under the
+    pool's own rules instead of falling back to a fresh session. Elsewhere it is
+    handled as StoreUnavailable."""
+
+
 @dataclass(frozen=True)
 class Lease:
     session_id: str

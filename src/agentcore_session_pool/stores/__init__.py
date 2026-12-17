@@ -8,6 +8,7 @@ from .base import (
     ReleaseResult,
     SessionRecord,
     SessionStore,
+    StoreBusy,
     StoreUnavailable,
 )
 from .memory import MemoryStore
@@ -25,5 +26,6 @@ __all__ = [
     "ReleaseResult",
     "SessionRecord",
     "SessionStore",
+    "StoreBusy",
     "StoreUnavailable",
 ]
