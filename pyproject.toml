@@ -8,10 +8,7 @@ dynamic = ["version"]
 description = "Pool Amazon Bedrock AgentCore Runtime sessions like database connections: no cold starts, no idle sessions eating the account quota. Stateless agents only."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "PyYAML>=6",
-    "tzdata; sys_platform == 'win32'",   # zoneinfo has no system time zone database on Windows
-]
+dependencies = ["PyYAML>=6"]
 keywords = ["aws", "bedrock", "agentcore", "session", "pool", "cold-start"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -48,7 +45,7 @@ dev = [
 path = "src/agentcore_session_pool/__init__.py"
 
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/config.example.yaml", "/README.md"]
+include = ["/src", "/tests", "/examples", "/config.example.yaml", "/README.md"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentcore_session_pool"]
@@ -75,7 +72,7 @@ select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["src"]
+files = ["src", "examples/keep-warm/handler.py"]
 strict = true
 
 [[tool.mypy.overrides]]

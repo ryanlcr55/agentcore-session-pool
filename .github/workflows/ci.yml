@@ -86,3 +86,18 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  terraform:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/keep-warm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+      - run: terraform fmt -check -diff
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - run: terraform test   # against a mock AWS provider: creates nothing

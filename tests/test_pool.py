@@ -25,7 +25,7 @@ from agentcore_session_pool import (
     load_config,
 )
 from agentcore_session_pool.agent import _WarmGuard
-from support import IDLE, LIFE, Clock, FakeRuntime, make
+from support import IDLE, LIFE, FakeRuntime, make
 
 
 class BorrowReturn(unittest.TestCase):
@@ -290,36 +290,6 @@ class KeepWarm(unittest.TestCase):
             keeper.tick()
         self.assertEqual(pool.state().total, 1)
         self.assertEqual(pool.stats.idle_expired, 5)
-
-    def test_schedule_window(self):
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-
-        tz = ZoneInfo("Asia/Taipei")
-        clock = Clock(datetime(2026, 11, 20, 11, 50, tzinfo=tz).timestamp())  # a Friday
-        pool, _, _ = make(
-            capacity=10,
-            clock=clock,
-            keep_warm={
-                "timezone": "Asia/Taipei",
-                "schedule": [
-                    {
-                        "start": "11:55",
-                        "duration_s": 3600,
-                        "min_free": 4,
-                        "days": ["mon", "tue", "wed", "thu", "fri"],
-                    }
-                ],
-            },
-        )
-        keeper = Keeper(pool)
-        keeper.tick()
-        self.assertEqual(pool.state().free, 0)  # 11:50, before the window
-        clock.advance(600)
-        keeper.tick()
-        self.assertEqual(pool.state().free, 4)  # 12:00, inside
-        clock.advance(24 * 3600)  # Saturday noon: not a listed day
-        self.assertEqual(pool.config.keep_warm.effective_min_free(clock.t), 0)
 
 
 class BotoClients(unittest.TestCase):
@@ -711,7 +681,7 @@ class ConfigFile(unittest.TestCase):
         cfg = load_config(os.path.join(root, "config.example.yaml"))
         self.assertEqual(cfg.pool.capacity, 100)
         self.assertIsNone(cfg.session.idle_timeout_s)  # "auto"
-        self.assertEqual(cfg.keep_warm.schedule[0].min_free, 20)
+        self.assertEqual((cfg.keep_warm.min_free, cfg.keep_warm.lead_s), (0, 60))
 
     def test_rejects_bad_values(self):
         for bad in (
@@ -719,27 +689,27 @@ class ConfigFile(unittest.TestCase):
             {"pool": {"on_exhausted": "panic"}},
             {"pool": {"capacityy": 3}},
             {"pool": {"capacity": 2}, "keep_warm": {"min_free": 3}},
-            {"keep_warm": {"timezone": "Asia/Taipai"}},
-            {"keep_warm": {"schedule": [{"start": "25:00", "duration_s": 60, "min_free": 1}]}},
-            {"keep_warm": {"schedule": [{"start": "noon", "duration_s": 60, "min_free": 1}]}},
-            {"keep_warm": {"schedule": [{"start": "11:55", "duration_s": 0, "min_free": 1}]}},
+            {"keep_warm": {"min_free": -1}},
             # Wrong types: a quoted number, a bool, a list where a mapping belongs.
             {"pool": {"capacity": "100"}},
             {"pool": {"acquire_timeout_s": True}},
             {"pool": {"capacity": 2.5}},
             {"session": {"safety_margin_s": "60"}},
             {"runtime": {"region": 1}},
-            {"keep_warm": {"schedule": [{"start": "11:55", "duration_s": 60, "min_free": "4"}]}},
-            {
-                "keep_warm": {
-                    "schedule": [{"start": "11:55", "duration_s": 60, "min_free": 1, "days": "mon"}]
-                }
-            },
-            {"keep_warm": {"schedule": {"start": "11:55"}}},
+            {"keep_warm": {"min_free": "4"}},
             {"pool": [1, 2]},
         ):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 from_dict(bad)
+
+    def test_keep_warm_time_windows_are_gone(self):
+        # When to keep sessions warm is up to whatever runs the Keeper (a cron, an
+        # EventBridge schedule). An old file must say so, not silently keep them warm.
+        for old in ({"schedule": []}, {"timezone": "Asia/Taipei"}):
+            with self.subTest(old=old), self.assertRaises(ConfigError) as caught:
+                from_dict({"keep_warm": old})
+            self.assertIn("schedule", str(caught.exception))
+            self.assertIn("Keeper", str(caught.exception))
 
     def test_numbers_may_be_written_as_ints(self):
         cfg = from_dict({"pool": {"acquire_timeout_s": 2, "max_new_sessions_per_s": 5}})

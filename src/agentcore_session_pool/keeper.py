@@ -30,7 +30,7 @@ class Keeper:
         pool = self.pool
         pool.housekeep()
         now = pool.clock()
-        min_free = pool.config.keep_warm.effective_min_free(now)
+        min_free = pool.config.keep_warm.min_free
         if min_free > 0:
             self._keep_warm(min_free, now, *pool.cutoffs(now))
             pool.notify(everyone=True)

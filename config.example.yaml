@@ -29,12 +29,8 @@ session:
   on_retire: expire        # expire = let the runtime reclaim it; stop = StopRuntimeSession now
 
 keep_warm:                 # the only part that costs extra: it keeps sessions alive on purpose.
-                           # Needs a Keeper running (Keeper(pool).start()).
-  min_free: 0              # 0 = off. N = always keep N spare sessions lendable.
-  lead_s: 60
-  timezone: Asia/Taipei
-  schedule:                # raise the floor ahead of a known peak
-    - start: "11:55"
-      duration_s: 5400
-      min_free: 20
-      days: [mon, tue, wed, thu, fri]
+                           # Applies only where a Keeper runs, and only while it runs: run it
+                           # on a schedule (cron, EventBridge) to keep sessions warm at set hours.
+  min_free: 0              # 0 = off. N = keep N spare sessions lendable while the Keeper runs.
+  lead_s: 60               # ping this long before an idle session stops being lendable; at
+                           # least the time between two Keeper ticks (120 for a 1-minute schedule)

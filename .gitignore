@@ -12,3 +12,9 @@ coverage.xml
 htmlcov/
 .env
 *.env
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.zip

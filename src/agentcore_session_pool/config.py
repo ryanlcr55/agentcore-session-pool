@@ -4,15 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import re
 import types
 import typing
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
-_DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 class ConfigError(ValueError):
@@ -52,36 +47,9 @@ class SessionConfig:
 
 
 @dataclass
-class Window:
-    start: str  # "HH:MM" local time
-    duration_s: float
-    min_free: int
-    days: list[str] = field(default_factory=lambda: list(_DAYS))
-
-    def active(self, local: datetime) -> bool:
-        hh, mm = (int(x) for x in self.start.split(":"))
-        for back in (0, 1):  # a window may have started yesterday
-            day = local - timedelta(days=back)
-            begin = day.replace(hour=hh, minute=mm, second=0, microsecond=0)
-            if _DAYS[begin.weekday()] in self.days and begin <= local < begin + timedelta(
-                seconds=self.duration_s
-            ):
-                return True
-        return False
-
-
-@dataclass
 class KeepWarmConfig:
     min_free: int = 0  # 0 = never keep anything alive: no extra cost
     lead_s: float = 60.0  # ping this long before a session would stop being lendable
-    timezone: str = "UTC"
-    schedule: list[Window] = field(default_factory=list)
-
-    def effective_min_free(self, now: float) -> int:
-        if not self.schedule:
-            return self.min_free
-        local = datetime.fromtimestamp(now, ZoneInfo(self.timezone))
-        return max([self.min_free] + [w.min_free for w in self.schedule if w.active(local)])
 
 
 @dataclass
@@ -110,24 +78,10 @@ class Config:
             raise ConfigError("pool.max_waiters must be >= 0, or null for no limit")
         if p.housekeeping_interval_s <= 0:
             raise ConfigError("pool.housekeeping_interval_s must be > 0")
-        if k.min_free < 0 or any(w.min_free < 0 for w in k.schedule):
+        if k.min_free < 0:
             raise ConfigError("keep_warm.min_free must be >= 0")
-        if max([k.min_free] + [w.min_free for w in k.schedule]) > p.capacity:
+        if k.min_free > p.capacity:
             raise ConfigError("keep_warm.min_free can't exceed pool.capacity")
-        try:
-            ZoneInfo(k.timezone)
-        except (ZoneInfoNotFoundError, ValueError) as e:
-            raise ConfigError(f"keep_warm.timezone {k.timezone!r} is not a known time zone") from e
-        for w in k.schedule:
-            if not set(w.days) <= set(_DAYS):
-                raise ConfigError(f"keep_warm.schedule days must be among {_DAYS}")
-            if not _is_hhmm(w.start):
-                raise ConfigError(
-                    f"keep_warm.schedule start {w.start!r} must be a quoted 'HH:MM' string"
-                    " (YAML reads an unquoted 11:55 as a number)"
-                )
-            if w.duration_s <= 0:
-                raise ConfigError("keep_warm.schedule duration_s must be > 0")
         return self
 
     def validate_lifecycle(self, idle_timeout_s: float, max_lifetime_s: float) -> None:
@@ -139,11 +93,6 @@ class Config:
             raise ConfigError("session.lifetime_margin_s must be smaller than the max lifetime")
         if k.lead_s >= idle_timeout_s - s.safety_margin_s:
             raise ConfigError("keep_warm.lead_s leaves no room before the idle cutoff")
-
-
-def _is_hhmm(value: object) -> bool:
-    m = re.fullmatch(r"(\d{1,2}):(\d{2})", value) if isinstance(value, str) else None
-    return m is not None and int(m[1]) < 24 and int(m[2]) < 60
 
 
 def _type_ok(value: object, hint: Any) -> bool:
@@ -198,11 +147,12 @@ def from_dict(d: dict[str, Any] | None) -> Config:
     for key in ("idle_timeout_s", "max_lifetime_s"):
         sess[key] = _auto(key, sess.get(key))
     kw = _mapping(d.get("keep_warm"), "keep_warm")
-    schedule = kw.get("schedule") or []
-    if not isinstance(schedule, list):
-        raise ConfigError("keep_warm.schedule must be a list of windows")
+    if gone := sorted({"schedule", "timezone"} & kw.keys()):
+        raise ConfigError(
+            f"keep_warm.{gone[0]} is no longer supported: keep sessions warm only when you "
+            "want by running the Keeper on a schedule of your own (cron, EventBridge)"
+        )
     try:
-        kw["schedule"] = [Window(**_mapping(w, "keep_warm.schedule[]")) for w in schedule]
         cfg = Config(
             runtime=RuntimeConfig(**_mapping(d.get("runtime"), "runtime")),
             pool=PoolConfig(**_mapping(d.get("pool"), "pool")),
