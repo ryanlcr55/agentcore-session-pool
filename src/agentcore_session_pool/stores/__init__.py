@@ -11,6 +11,7 @@ from .base import (
     StoreBusy,
     StoreUnavailable,
 )
+from .dynamodb import DynamoDBStore
 from .memory import MemoryStore
 from .redis import RedisStore
 
@@ -18,6 +19,7 @@ __all__ = [
     "FREE",
     "LEASED",
     "STOPPING",
+    "DynamoDBStore",
     "Lease",
     "MemoryStore",
     "PoolState",

@@ -26,6 +26,7 @@ classifiers = [
 
 [project.optional-dependencies]
 aws = ["boto3>=1.40"]
+dynamodb = ["boto3>=1.45"]  # botocore 1.45: a retry waits at most 25 ms
 redis = ["redis>=5"]
 otel = ["opentelemetry-api>=1.20"]
 dev = [

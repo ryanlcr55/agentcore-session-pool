@@ -23,8 +23,8 @@ def test_public_names_resolve() -> None:
 
 
 def test_boto3_redis_and_opentelemetry_are_optional() -> None:
-    # BotoRuntime, RedisStore and instrument_opentelemetry import them when used, so the
-    # core works without the [aws], [redis] and [otel] extras.
+    # BotoRuntime, RedisStore, DynamoDBStore and instrument_opentelemetry import them when
+    # used, so the core works without the [aws], [redis], [dynamodb] and [otel] extras.
     requires = metadata.requires("agentcore-session-pool") or []
     core = [r.lower() for r in requires if "extra ==" not in r]
     assert not any(r.startswith(("boto3", "redis", "opentelemetry")) for r in core)
@@ -32,6 +32,15 @@ def test_boto3_redis_and_opentelemetry_are_optional() -> None:
 
 def test_importing_the_package_loads_neither_boto3_nor_redis() -> None:
     code = "import sys, agentcore_session_pool as p; p.RedisStore; p.BotoRuntime; "
-    code += "print(sorted({'boto3', 'redis'} & set(sys.modules)))"
+    code += "p.DynamoDBStore; "
+    code += "print(sorted({'boto3', 'botocore', 'redis'} & set(sys.modules)))"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
+
+
+def test_the_dynamodb_extra_brings_boto3() -> None:
+    requires = metadata.requires("agentcore-session-pool") or []
+    dynamodb = [r.lower() for r in requires if "extra == 'dynamodb'" in r]
+    # 1.45: botocore's standard retry waits at most 25 ms for DynamoDB, which the README
+    # and DynamoDBStore.from_table promise (checked in botocore/retries/standard.py).
+    assert any(r.startswith("boto3>=1.45") for r in dynamodb), requires

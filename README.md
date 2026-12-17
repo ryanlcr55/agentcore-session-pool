@@ -46,6 +46,7 @@ session 池讓請求重複使用還活著的 session。需要的 session 數取�
 ```bash
 pip install "agentcore-session-pool[aws]"         # 含 boto3，使用內建的 BotoRuntime
 pip install "agentcore-session-pool[aws,redis]"   # 再加上 Redis：多個 process 共用一個池
+pip install "agentcore-session-pool[aws,dynamodb]"  # 或用 DynamoDB 共用一個池（不需要 VPC）
 pip install "agentcore-session-pool[aws,otel]"    # 再加上 OpenTelemetry 的指標輸出
 pip install agentcore-session-pool                # 只裝核心（依賴 PyYAML），自己實作 RuntimeClient
 ```
@@ -213,6 +214,67 @@ pool = SessionPool(cfg, runtime, store=store)
 - **測試過的環境。** Redis 7.4：單機、叢集模式，以及透過 `RedisCluster` client 連到單一節點的叢集，都通過全部共用測試。多個分片的叢集、Amazon ElastiCache、MemoryDB 與 Valkey 還沒有實測；如果它不允許 script 讀取時間，建立 store 時加上 `server_time=False`，速率限制與 `Keeper` 的負責權改用各台機器的時鐘（時鐘每差 50 毫秒，同一瞬間會多放行 1 個新 session；負責權換手的時間則會提早或延後，差的就是兩台機器的時鐘差）。
 - 連線字串有密碼時，從環境變數或 Secrets Manager 讀取，不要寫進程式或設定檔；正式環境用 `rediss://`（TLS）。
 
+### 多個 process 共用一個池（DynamoDB）
+
+不想為了池去維運 Redis（VPC、ElastiCache、連線字串與密碼），可以把 session 清單放進 DynamoDB 表：不用 VPC、按請求計費、沒有伺服器要管，Lambda 呼叫端不必放進 VPC 也能用。代價是每次借還比 Redis 慢（一次 HTTPS 請求，Redis 是一段 Lua script），而且每個池有吞吐量上限（見下面「吞吐量」）。
+
+```bash
+pip install "agentcore-session-pool[aws,dynamodb]"   # boto3 1.45 以上
+```
+
+```python
+from agentcore_session_pool import DynamoDBStore
+
+runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+store = DynamoDBStore.from_table("agentcore-session-pool", name="my-agent", region="ap-northeast-1")
+pool = SessionPool(cfg, runtime, store=store)
+```
+
+表要先建好。測試或試用可以用 `DynamoDBStore.create_table(boto3.client("dynamodb"), "agentcore-session-pool")`（按請求計費，建好才返回）；正式環境用 Terraform：
+
+```hcl
+resource "aws_dynamodb_table" "session_pool" {
+  name         = "agentcore-session-pool"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pool"
+  range_key    = "sk"
+
+  attribute {
+    name = "pool"
+    type = "S"
+  }
+  attribute {
+    name = "sk"
+    type = "S"
+  }
+  attribute {
+    name = "state_at"
+    type = "S"
+  }
+
+  # 借出時要「強一致」地找出最近歸還的 session，所以是 LSI，不是 GSI（GSI 不支援強一致讀取）
+  local_secondary_index {
+    name            = "by_state"
+    range_key       = "state_at"
+    projection_type = "ALL"
+  }
+}
+```
+
+- **同一張表上 `name` 相同的 process 共用一個池**，和 Redis 一樣：`capacity` 與 `max_new_sessions_per_s` 是所有 process 加起來的上限，一個 runtime endpoint 用一個 `name`。一張表可以放很多個池。
+- **不會重複借出。** 每次改變 session 的狀態都是一個條件式寫入：只有 session 還是讀到時的樣子才會成功，兩個 process 不會借到同一個。會改變 session 數的操作（新增、確認停掉、閒置逾時後忘掉）是 transaction，連同計數一起寫，名額不會超過 `capacity`。決定事情的讀取都是強一致讀取。實測：4 個 process 搶 3 個 session、各借還 100 次，沒有任何一次同時持有。
+- **IAM。** 呼叫端與 Keeper 需要 `dynamodb:GetItem`、`dynamodb:Query`、`dynamodb:UpdateItem`、`dynamodb:PutItem`、`dynamodb:DeleteItem`，資源是表本身與 `table/<表名>/index/*`。transaction 沒有自己的 IAM action，裡面的每個動作照 `PutItem`、`UpdateItem`、`DeleteItem` 檢查（[DynamoDB 文件](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/transaction-apis-iam.html)）。
+- **時鐘。** DynamoDB 的條件式讀不到伺服器時間，所以速率限制、租約與 Keeper 的負責權都用各台機器自己的時鐘（Redis 版的速率限制與負責權用 Redis 的時鐘）。機器之間的時鐘差 d 秒，同一瞬間會多放行 d × `max_new_sessions_per_s` 個新 session（每秒 20 個時，差 50 毫秒多 1 個），負責權換手也會提早或延後 d 秒。在 AWS 上用 Amazon Time Sync Service，時鐘差通常在 1 毫秒左右。**每台機器都要校時**：時鐘快了 d 秒的機器會把排程寫到 d 秒之後，其他機器在這 d 秒內開不了新 session（最多 60 秒；排程比自己的時鐘超前 60 秒以上時，視為那台機器的時鐘有問題，從現在重新排）。Redis 版用 Redis 的時鐘，沒有這個問題。
+- **吞吐量。** 一個池的所有資料都在同一個 partition key 底下（LSI 的強一致讀取需要這樣），而一個 partition key 每秒最多 1,000 個寫入單位、3,000 個讀取單位；有 LSI 的表也不會為了流量把它拆開（[DynamoDB 文件](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html)、[AWS Database Blog](https://aws.amazon.com/blogs/database/part-3-scaling-dynamodb-how-partitions-hot-keys-and-split-for-heat-impact-performance/)）。在 DynamoDB Local 用 `ReturnConsumedCapacity` 量到的用量：借出 = 1 次查詢（1 讀取單位）+ 1 次更新（3 寫入單位：表 1 個，LSI 的排序鍵改變要刪一筆、加一筆共 2 個）；歸還 = 3 寫入單位。所以一次借還是 6 寫入單位，每個池名稱每秒最多約 1,000 ÷ 6 ≈ 160 次借還（`renew` 每次再加 3）。新開一個 session 另外要 1 次排程（1 讀取 + 1 寫入）與 1 次 transaction（6 寫入）；停掉一個 session 是 9 寫入：先改成「停止中」（3 寫入，和歸還一樣是排序鍵改變），確認停掉時再 1 次 transaction（6 寫入）。這些受每秒 25 個新 session 的上限約束，佔得不多。超過每秒約 160 次借還的流量用 Redis，或把流量分給多個 `name`（各自的 `capacity` 加起來仍要低於帳號名額）。
+- **費用。** 以 US East (N. Virginia) 的按請求計費（每百萬寫入單位 US$0.625、每百萬讀取單位 US$0.125，[DynamoDB 定價頁](https://aws.amazon.com/dynamodb/pricing/) 2026-12-17 查閱）計算，一次借還 6 寫入 + 1 讀取 ≈ US$0.0000039，一百萬個請求約 US$3.9。另外每個 process 在有借出時每 5 秒最多整理一次，每次至少 7 次查詢（每次查詢最少算 1 個讀取單位），一直有流量的 process 一個月約 360 萬讀取單位、約 US$0.45；等待 session 的請求輪詢時，每次也是 1 個讀取單位。東京區域的單價沒有查證。
+- **DynamoDB 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。`from_table` 建立的 client 連線與每次回應最多等 0.5 秒（`timeout_s`），失敗會再送一次（botocore 1.45 起最多再等 25 毫秒，所以 `[dynamodb]` 要求 boto3 1.45 以上），之後的 1 秒內（`retry_after_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連不上（連線錯誤、逾時、5xx）才會暫停；DynamoDB 有回應的錯誤（`AccessDeniedException`、表不存在、`ValidationException`）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。被限流（`ProvisionedThroughputExceededException`、`ThrottlingException`、`RequestLimitExceeded`、transaction 一直互相衝突）算 store 太忙（`StoreBusy`），借用照池的規則等待，計入 `store_busy`。
+- **transaction 衝突。** 計數項目每次新增、確認停掉、閒置逾時忘掉 session 時都會寫到。真的 DynamoDB 遇到同時寫同一個項目的 transaction 會直接取消其中一個（`TransactionConflict`），不會排隊（DynamoDB Local 會排隊，所以本機測不出來）。被取消時隨機退避後重試，最多 8 次、總共最多約 0.25 秒，還是衝突才算 `StoreBusy`；整理時某一個 session 一直衝突，就留給下一次整理，其他的照做。**真的 DynamoDB 上衝突有多常發生還沒有量過。**自己建立 client 再傳入 `DynamoDBStore(client, table, name=...)` 時，逾時與重試要自己設：boto3 的預設是連線與讀取各等 60 秒。
+- **連線數。** `from_table` 的 `max_connections`（預設 100）是保留重複使用的 HTTP 連線數。botocore 不會讓呼叫排隊等連線，超過時另開一條、用完關掉，所以不需要 Redis 版那種給歸還專用的連線。
+- **重送。** botocore 沒收到回應會重送。新增 session 的 transaction 帶 `ClientRequestToken`，重送拿回原本那張租約；確認停掉、閒置逾時忘掉的重送，第二次會因為項目已經不在而不再扣計數；借出的重送會多借一個 session，它在租約到期後被收回、停掉（和 Redis 版相同的取捨）。
+- **`pool.state()` 不是一個瞬間的快照。** 它是一次分頁查詢，讀的同時有 session 在改變狀態時，各狀態的數字可能差一兩個。只用在指標與觀察，借出與名額的判斷不依賴它。
+- **prefork。** `from_table` 建立的 store 在 fork 出來的子 process 第一次呼叫時會自己建立新的 client；自己傳入 client 的話，要在 fork 之後再建立 store。
+- **測試過的環境。** 只在 DynamoDB Local 3.3 上跑過全部共用測試、與記憶體版的隨機比對，以及多 process 的測試（不重複借出、共用一個速率、Keeper 只有一個在做事、當掉的 process 的租約被收回）。在 DynamoDB Local 上，一次借還（借出加歸還）p50 4.0 毫秒、p99 12 毫秒（本機、500 次）；**真的 DynamoDB 還沒有測過**：延遲、transaction 衝突的頻率（見上）、實際的限流行為與帳單上的用量都還沒有實測。
+
 ### 在 AWS Lambda 裡呼叫
 
 呼叫端本身是 Lambda 時，池建在 handler 外面，同一個執行環境之後的呼叫都沿用它（連同 Redis 的連線），並且用 `RedisStore`：
@@ -244,7 +306,7 @@ def handler(event, context):
         return json.loads(resp["response"].read())
 ```
 
-- **要用 `RedisStore`。** 一般的 Lambda 一個執行環境一次只處理一個請求。用記憶體 store 的話，每個執行環境各有一個池：只有同一個執行環境的下一次呼叫能重複使用 session；`capacity` 與 `max_new_sessions_per_s` 也是每個執行環境各算各的，擋不住帳號每秒 25 個新 session 的上限；執行環境被 Lambda 回收時，它手上的 session 沒有人停，會一直佔著名額到閒置逾時。
+- **要用 `RedisStore` 或 `DynamoDBStore`。** 一般的 Lambda 一個執行環境一次只處理一個請求。用記憶體 store 的話，每個執行環境各有一個池：只有同一個執行環境的下一次呼叫能重複使用 session；`capacity` 與 `max_new_sessions_per_s` 也是每個執行環境各算各的，擋不住帳號每秒 25 個新 session 的上限；執行環境被 Lambda 回收時，它手上的 session 沒有人停，會一直佔著名額到閒置逾時。
 - **背景執行緒會跟著凍結。** handler 回傳後 Lambda 就凍結執行環境，背景裡還沒做完的 `StopRuntimeSession` 要等下一次呼叫才繼續；執行環境被回收的話就不會做。
   - 池裡的 session 不受影響：要停的 session 在 Redis 裡記為「停止中」，30 秒後任何一個執行環境都會再試。實測讓一個 process 在歸還後、停止前被砍掉，另一個 process 在 30 秒後把它停掉了。
   - 不在池裡的 session（Redis 連不上時臨時開的，或 `on_exhausted: overflow` 開的）沒有記錄。它的停止沒做的話，會佔一個名額到閒置逾時（預設 15 分鐘）。
@@ -362,7 +424,7 @@ pool:
 
 這是 0.1 版（Alpha），請先在非正式環境評估。
 
-- **共用的 store 目前只有 Redis。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用 Redis store 才能跨執行環境重複使用。DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。
+- **共用的 store 有 Redis 與 DynamoDB。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用 Redis 或 DynamoDB store 才能跨執行環境重複使用。DynamoDB store 只在 DynamoDB Local 上測過；要用其他儲存，可以自行實作 `SessionStore` Protocol。
 - **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
@@ -379,6 +441,9 @@ pytest --cov
 docker run -d -p 127.0.0.1:6379:6379 redis:7-alpine
 TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest --cov
 # 再設 TEST_REDIS_CLUSTER_URL（叢集任一節點的位址），會用 RedisCluster client 把共用測試再跑一次
+# DynamoDBStore 的測試用 DynamoDB Local；沒設 TEST_DYNAMODB_URL 時會略過（測試用假的憑證，不會連到 AWS）
+docker run -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory -sharedDb
+TEST_DYNAMODB_URL=http://127.0.0.1:8000 pytest --cov
 ruff check . && ruff format --check .
 mypy
 ```

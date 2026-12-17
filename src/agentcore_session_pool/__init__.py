@@ -5,6 +5,7 @@ from .keeper import Keeper
 from .pool import Borrowed, PoolExhausted, SessionPool, new_session_id
 from .runtime import BotoRuntime, RuntimeClient
 from .stores import (
+    DynamoDBStore,
     Lease,
     MemoryStore,
     PoolState,
@@ -21,6 +22,7 @@ __all__ = [
     "BotoRuntime",
     "Config",
     "ConfigError",
+    "DynamoDBStore",
     "Keeper",
     "Lease",
     "MemoryStore",
