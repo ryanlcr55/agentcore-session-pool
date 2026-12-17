@@ -30,6 +30,7 @@ async def in_thread(
     abandoned: Callable[[T], object] | None = None,
     *,
     on_loop_if_no_thread: bool = False,
+    expected: tuple[type[Exception], ...] = (),
 ) -> T:
     """call() on a thread of its own, in the caller's context (contextvars), awaited.
 
@@ -37,7 +38,9 @@ async def in_thread(
     whatever moment: before the call ended, or after, before the caller resumed.
     on_loop_if_no_thread: when no thread can be started (the process is at its limit),
     run the call on the loop rather than fail. For calls that must happen, like a return,
-    and do not wait. Otherwise the caller gets the RuntimeError and nothing is done."""
+    and do not wait. Otherwise the caller gets the RuntimeError and nothing is done.
+    expected: errors not worth a log when they come after the caller was cancelled;
+    any other is logged, as nobody is left to raise it to."""
     loop = asyncio.get_running_loop()
     future: asyncio.Future[T] = loop.create_future()
     context = contextvars.copy_context()
@@ -51,6 +54,8 @@ async def in_thread(
         if future.done():  # the caller was cancelled: nobody takes it
             if error is None:
                 give_back(outcome.result())
+            elif isinstance(error, Exception) and not isinstance(error, expected):
+                _log.error("a call failed after its caller was cancelled", exc_info=error)
         elif error is None:
             future.set_result(outcome.result())
         else:

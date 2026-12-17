@@ -254,7 +254,9 @@ class SessionPool:
     async def acquire_async(self, timeout: float | None = None) -> Lease:
         """acquire() for a coroutine: waits without blocking the event loop. A session
         found after the coroutine was cancelled is given back."""
-        return await in_thread(lambda: self.acquire(timeout), abandoned=self.release)
+        return await in_thread(
+            lambda: self.acquire(timeout), abandoned=self.release, expected=(PoolExhausted,)
+        )
 
     async def release_async(
         self, lease: Lease, healthy: bool = True, cold: bool | None = None

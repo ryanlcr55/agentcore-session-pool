@@ -209,6 +209,46 @@ class CancelledWhileWaiting(unittest.IsolatedAsyncioTestCase):
         await self.settled(pool)
         self.assertEqual((pool.state().free, pool.state().leased), (1, 0))
 
+    async def test_a_return_is_made_even_if_its_caller_is_cancelled(self):
+        go = threading.Event()
+
+        class SlowReturn(MemoryStore):
+            def release(self, *args, **kwargs):
+                go.wait(2)
+                return super().release(*args, **kwargs)
+
+        pool, _, _ = real_pool(store=SlowReturn())
+        lease = await pool.acquire_async()
+        returning = asyncio.create_task(pool.release_async(lease))
+        await asyncio.sleep(0.02)
+        returning.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await returning
+        go.set()
+        await self.settled(pool)
+        self.assertEqual((pool.state().free, pool.state().leased), (1, 0))
+
+    async def test_a_return_that_fails_after_its_caller_left_is_logged(self):
+        # Nobody is left to raise it to; it must not vanish.
+        go = threading.Event()
+
+        class Broken(MemoryStore):
+            def release(self, *args, **kwargs):
+                go.wait(2)
+                raise ValueError("a bug in the store")
+
+        pool, _, _ = real_pool(store=Broken())
+        lease = await pool.acquire_async()
+        returning = asyncio.create_task(pool.release_async(lease))
+        await asyncio.sleep(0.02)
+        with self.assertLogs("agentcore_session_pool.pool", "ERROR") as logs:
+            returning.cancel()
+            go.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await returning
+            await asyncio.sleep(0.1)
+        self.assertIn("a bug in the store", "\n".join(logs.output))
+
 
 class NoThreadToBeHad(unittest.IsolatedAsyncioTestCase):
     """A process at its thread limit, as with thousands of waiting callers."""
