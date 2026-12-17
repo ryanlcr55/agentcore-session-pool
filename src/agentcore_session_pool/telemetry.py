@@ -60,6 +60,7 @@ _COUNTS = {
     "stop_errors": "StopErrors",
     "stops_abandoned": "StopsAbandoned",
     "store_errors": "StoreErrors",
+    "store_busy": "StoreBusy",
     "housekeeping_errors": "HousekeepingErrors",
 }
 _STATES = ("free", "draining", "leased", "stopping")  # read from the store

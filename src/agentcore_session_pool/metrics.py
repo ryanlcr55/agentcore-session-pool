@@ -26,7 +26,8 @@ class Stats:
     stopped: int = 0
     stop_errors: int = 0  # failed attempts; a pooled session is tried again
     stops_abandoned: int = 0  # never confirmed stopped; left to the runtime's idle timeout
-    store_errors: int = 0
+    store_errors: int = 0  # store calls that failed: down, refused, broken
+    store_busy: int = 0  # store calls it was too busy to take (StoreBusy): load, not an outage
     housekeeping_errors: int = 0  # housekeeping / keeper passes that raised; they keep running
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 

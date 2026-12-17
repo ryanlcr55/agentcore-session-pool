@@ -205,7 +205,7 @@ pool = SessionPool(cfg, runtime, store=store)
 - **不會重複借出。** 每個操作是一段 Lua script，Redis 會一次執行完，兩個 process 不會借到同一個 session。持有者當掉時，其他任何一個 process 都會在租約到期後收回並停掉那個 session。
 - **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。Redis 有回應、只是連線都在用時不算連不上：借用照池的規則等待（自己寫 store 時，這種情況拋 `StoreBusy`）。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
 - **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
-- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。Redis 太忙（連線都在用）另外寫一行，借用這時是等待、不是冷啟動；也計入 `store_errors`。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
+- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。Redis 太忙（連線都在用）另外寫一行，計入 `pool.stats.store_busy`，不算進 `store_errors`：借用這時是等待、不是冷啟動，依 `store_errors` 設的警報只在 store 真的出問題時才響。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
 - **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
 - **保溫。** 每個 process 都可以啟動 `Keeper`，同一時間只有一個在做事，負責權記在 Redis，用 Redis 的時鐘計時。serverless 用上面「保溫」的 Terraform 範例。
 - **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。
@@ -280,14 +280,14 @@ instrument_opentelemetry(pool)
 
 | 數字 | CloudWatch（EMF） | OpenTelemetry |
 | --- | --- | --- |
-| 次數：`reused`、`created`、`false_warm`、`saturated`、`rate_limited`、`exhausted`、`overflow`、`stop_errors`、`store_errors` 等 20 個 | 上一行之後的增加量，名稱改成 `Reused`、`FalseWarm` 這種寫法 | 累計值，`agentcore.session_pool.reused` 這種寫法 |
+| 次數：`reused`、`created`、`false_warm`、`saturated`、`rate_limited`、`exhausted`、`overflow`、`stop_errors`、`store_errors`、`store_busy` 等 21 個 | 上一行之後的增加量，名稱改成 `Reused`、`FalseWarm` 這種寫法 | 累計值，`agentcore.session_pool.reused` 這種寫法 |
 | 等待時間 `wait_s_total` | `WaitTime`（秒） | `agentcore.session_pool.wait_time`（秒） |
 | session 數 | `Free`、`Draining`、`Leased`、`Stopping` | `agentcore.session_pool.session.count`，以 `agentcore.session_pool.session.state` 屬性區分 |
 | 上限、等待中的呼叫 | `Capacity`、`Waiting` | `agentcore.session_pool.session.max`、`agentcore.session_pool.session.pending_requests` |
 | 使用率 | `Saturation`（0 到 1） | 無，用 leased 除以 max |
 
 - 不輸出比例（`reuse_rate`、`false_warm_rate`）：請在圖表上用次數相除，比例的平均不等於整體的比例。`wait_s_max` 是開機以來的最大值，也不輸出。
-- CloudWatch 的命名空間預設是 `AgentCoreSessionPool`，唯一的維度是 runtime 的 ID（不含帳號 ID）。可以用 `namespace`、`dimensions` 改。每一組不同的維度值會多出 28 個自訂指標，各自計費，不要放請求或 session 的 ID。CloudWatch 會默默丟掉的名稱或值（命名空間用了英數字與 `. - _ / # :`、空白以外的字元、太長、超過 30 個維度），這裡建立時就會拒絕。
+- CloudWatch 的命名空間預設是 `AgentCoreSessionPool`，唯一的維度是 runtime 的 ID（不含帳號 ID）。可以用 `namespace`、`dimensions` 改。每一組不同的維度值會多出 29 個自訂指標，各自計費，不要放請求或 session 的 ID。CloudWatch 會默默丟掉的名稱或值（命名空間用了英數字與 `. - _ / # :`、空白以外的字元、太長、超過 30 個維度），這裡建立時就會拒絕。
 - OpenTelemetry 的名稱比照它的資料庫連線池指標（`db.client.connection.*`）。一個 meter 上可以有多個池，用 `attributes` 區分，例如 `attributes={"pool": "chat"}`；新的池沿用已經不在的池的 `attributes`（例如重新設定後重建），次數會接著累加，不會掉回 0。
 - 多個 process：次數是各 process 自己的，加總即可。session 數在記憶體 store 也是各 process 自己的；共用的 store（Redis）則是每個 process 回報同一個池，要取最大值，不是加總。
 - store 連不上時，次數照常輸出，只少了 session 數（和 `Saturation`）。每次收集會讀一次 store；共用 store 是一次網路往返。

@@ -714,10 +714,11 @@ class SessionPool:
 
     def _store_failed(self, error: StoreUnavailable) -> None:
         """Count it, and say so once in a while. Callers are still served, so nothing
-        else tells an operator that the pool has stopped pooling."""
-        self.stats.inc("store_errors")
-        now = self._elapsed()
+        else tells an operator that the pool has stopped pooling. A busy store is counted
+        and reported apart: it is load, and an alarm on store_errors means an outage."""
         busy = isinstance(error, StoreBusy)
+        self.stats.inc("store_busy" if busy else "store_errors")
+        now = self._elapsed()
         with self._store_warning_lock:
             self._store_errors_unreported[busy] += 1
             if 0 <= now - self._last_store_warning[busy] < STORE_WARNING_EVERY_S:

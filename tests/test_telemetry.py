@@ -80,7 +80,7 @@ class EmfLine(unittest.TestCase):
         self.assertEqual(directive["Namespace"], "AgentCoreSessionPool")
         names = [m["Name"] for m in directive["Metrics"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names), 28)  # at most 100, or CloudWatch extracts none
+        self.assertEqual(len(names), 29)  # at most 100, or CloudWatch extracts none
         for metric in directive["Metrics"]:
             self.assertIn(metric["Unit"], CLOUDWATCH_UNITS, metric)
             value = doc[metric["Name"]]
@@ -90,6 +90,16 @@ class EmfLine(unittest.TestCase):
             for key in dimension_set:
                 self.assertIsInstance(doc[key], str, key)
         self.assertNotIn("\n", lines[0])
+
+    def test_a_busy_store_has_a_count_of_its_own(self):
+        pool, _, _ = make()
+        pool.stats.inc("store_busy", 3)
+        reporter, lines = self.reporter(pool)
+
+        reporter.emit()
+
+        doc = json.loads(lines[0])
+        self.assertEqual((doc["StoreBusy"], doc["StoreErrors"]), (3, 0))
 
     def test_units(self):
         pool, _, _ = make()
@@ -523,6 +533,16 @@ class OpenTelemetry(unittest.TestCase):
         self.assertTrue(metric.data.is_monotonic)
         self.assertEqual(second[("agentcore.session_pool.reused", ())][0], 6)
         self.assertEqual(second[("agentcore.session_pool.created", ())][0], 1)
+
+    def test_a_busy_store_has_a_count_of_its_own(self):
+        pool, _, _ = make()
+        pool.stats.inc("store_busy", 2)
+        instrument_opentelemetry(pool, meter=self.meter)
+
+        points = self.collect()
+
+        self.assertEqual(points[("agentcore.session_pool.store_busy", ())][0], 2)
+        self.assertEqual(points[("agentcore.session_pool.store_errors", ())][0], 0)
 
     def test_waiting_time_is_in_seconds(self):
         pool, _, _ = make()

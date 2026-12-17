@@ -805,6 +805,8 @@ class BusyStore(unittest.TestCase):
         lease = pool.acquire(timeout=2)
         self.assertTrue(lease.managed and lease.reused)
         self.assertEqual(pool.stats.overflow, 0)
+        # Counted apart: an alarm on store_errors means the store is down, not loaded.
+        self.assertEqual((pool.stats.store_busy, pool.stats.store_errors), (3, 0))
 
     def test_still_busy_at_the_deadline_is_exhausted(self):
         pool, _, _ = make(store=self.busy_for(10**6), clock=REAL_TIME)
