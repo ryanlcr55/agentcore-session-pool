@@ -10,7 +10,7 @@ import unittest
 import uuid
 from unittest import mock
 
-from agentcore_session_pool import MemoryStore
+from agentcore_session_pool import MemoryStore, StoreUnavailable
 from support import FakeRuntime
 
 HANDLER = pathlib.Path(__file__).parent.parent / "examples" / "keep-warm" / "handler.py"
@@ -71,6 +71,50 @@ class KeepWarmHandler(unittest.TestCase):
         self.assertEqual(len(self.urls), 1)
         self.assertEqual(result["prewarmed"], 2)  # nothing more to start the second time
 
+    def test_a_failed_tick_keeps_the_pool_and_what_redis_missed(self):
+        # A pool thrown away would take the returns Redis missed with it: those sessions
+        # would be stopped once their leases ran out, and as many new ones started.
+        env = environment(POOL_REDIS_URL="redis://r:6379/0")
+        down = StoreUnavailable("redis is down")
+        registers = iter([True])  # the first goes through, then Redis is gone
+
+        def register_once(*args):
+            if next(registers, None) is None:
+                raise down
+            return MemoryStore.register(self.store, *args)
+
+        with (
+            mock.patch.object(self.store, "release", side_effect=down),
+            mock.patch.object(self.store, "register", side_effect=register_once),
+            self.assertRaises(StoreUnavailable),
+        ):
+            self.call(env)  # one session started, its return missed; then Redis is gone
+        pool = self.module._keeper.pool
+        self.assertEqual(len(pool._returns_owed), 1)
+
+        result = self.call(env)
+
+        self.assertIs(self.module._keeper.pool, pool)
+        self.assertEqual(len(self.urls), 1)
+        self.assertEqual((result["free"], result["leased"], result["led"]), (2, 0, 1))
+
+    def test_a_tick_cut_off_by_the_timeout_holds_up_nobody(self):
+        # Lambda ends a call at its timeout: no except clause runs, the lead is kept.
+        env = environment(POOL_REDIS_URL="redis://r:6379/0")
+        self.call(env)
+        fresh = load_handler()  # the next call lands in a new environment
+        mock.patch.object(fresh, "BotoRuntime", lambda *a, **k: self.runtime).start()
+        mock.patch.object(fresh, "_store", lambda url, name: self.store).start()
+        self.addCleanup(mock.patch.stopall)
+        self.module = fresh
+
+        self.assertEqual(self.call(env)["led"], 1)
+
+    def test_a_keeper_elsewhere_that_leads_is_left_to_it(self):
+        self.assertTrue(self.store.lead("a-service-keeper", 0.0, 10.0**12))
+        result = self.call(environment(POOL_REDIS_URL="redis://r:6379/0"))
+        self.assertEqual((result["led"], result["prewarmed"]), (0, 0))
+
     def test_stops_are_made_before_the_call_returns(self):
         # Lambda freezes the environment once the handler returns: a stop left to a
         # background thread could wait until the next call, or never run.
@@ -99,17 +143,27 @@ class KeepWarmHandler(unittest.TestCase):
         attempts = config.retries["max_attempts"]
         self.assertLessEqual(attempts * (config.connect_timeout + config.read_timeout), 30)
 
-    def test_a_failed_tick_fails_the_call_and_the_next_call_starts_afresh(self):
-        # A rotated Redis password, say: the next call reads the address again.
+    def test_a_failed_tick_after_the_redis_address_changed_starts_afresh(self):
+        # A rotated Redis password, say: a failed tick reads the address again.
+        self.call(environment(POOL_REDIS_URL="redis://r:6379/0"))
+        rotated = environment(POOL_REDIS_URL="redis://new:6379/0")
+        with (
+            mock.patch.object(self.module.Keeper, "tick", side_effect=RuntimeError("boom")),
+            self.assertRaises(RuntimeError),
+        ):
+            self.call(rotated)
+        self.call(rotated)
+        self.assertEqual([url for url, _ in self.urls], ["redis://r:6379/0", "redis://new:6379/0"])
+
+    def test_a_failed_tick_fails_the_call(self):
         env = environment(POOL_REDIS_URL="redis://r:6379/0")
-        self.call(env)
         with (
             mock.patch.object(self.module.Keeper, "tick", side_effect=RuntimeError("boom")),
             self.assertRaises(RuntimeError),
         ):
             self.call(env)
         self.call(env)
-        self.assertEqual(len(self.urls), 2)
+        self.assertEqual(len(self.urls), 1)  # the same address: the same pool
 
     def test_without_a_redis_address_it_says_what_is_missing(self):
         with self.assertRaises(ValueError) as caught:

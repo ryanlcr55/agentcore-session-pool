@@ -37,36 +37,49 @@ AWS_CALLS = Config(
     connect_timeout=3, read_timeout=10, retries={"mode": "standard", "max_attempts": 2}
 )
 
-_pool: SessionPool | None = None  # kept for the next call in the same environment
+# Kept for the next call in the same environment, with the pool and its Redis connection,
+# and the Redis address they were made for.
+_keeper: Keeper | None = None
+_redis_url = ""
+
+# Every environment's keeper goes by this name and so shares one lead. With a reserved
+# concurrency of 1 they never run at once, and a tick cut off by the timeout then holds
+# up nobody: the next call goes ahead without waiting for its lead to run out.
+KEEPER_NAME = "keep-warm-lambda"
 
 
 def handler(event: object, context: object) -> dict[str, float]:
-    global _pool
-    pool = _pool if _pool is not None else _build_pool(os.environ)
+    global _keeper, _redis_url
+    if _keeper is None:
+        _redis_url = _redis_url_in(os.environ)
+        _keeper = Keeper(_build_pool(os.environ, _redis_url), name=KEEPER_NAME)
+    keeper = _keeper
     try:
-        Keeper(pool).tick()
+        led = keeper.tick()  # False while a Keeper elsewhere leads, e.g. in a service
     except Exception:
-        # Fail the call (alarm on Errors) and start afresh next time: the Redis
-        # address in the secret may have changed, e.g. a rotated password.
-        _pool = None
-        with contextlib.suppress(Exception):  # the tick's own error is the one to report
-            getattr(pool.store, "close", lambda: None)()
+        # Fail the call (alarm on Errors), and keep the pool: it holds the returns Redis
+        # missed and makes them once Redis answers again. Start afresh only if the
+        # address has changed, e.g. a rotated password. The tick's own error is the one
+        # to report.
+        with contextlib.suppress(Exception):
+            if _redis_url_in(os.environ) != _redis_url:
+                _keeper = None
+                getattr(keeper.pool.store, "close", lambda: None)()
         raise
-    _pool = pool
-    return pool.snapshot()
+    return {**keeper.pool.snapshot(), "led": float(led)}
 
 
-def _build_pool(env: Any) -> SessionPool:
+def _build_pool(env: Any, redis_url: str) -> SessionPool:
     config = from_dict(json.loads(env["POOL_CONFIG"]))
     rt = config.runtime
     runtime = BotoRuntime(rt.arn, rt.region, rt.qualifier, config=AWS_CALLS)
-    store = _store(_redis_url(env), env["POOL_NAME"])
+    store = _store(redis_url, env["POOL_NAME"])
     # Lambda freezes the environment as soon as the handler returns, so nothing may be
     # left to a background thread: with 0, stops are made within the tick.
     return SessionPool(config, runtime, store=store, background_threads=0)
 
 
-def _redis_url(env: Any) -> str:
+def _redis_url_in(env: Any) -> str:
     if url := env.get("POOL_REDIS_URL"):
         return str(url)
     if arn := env.get("POOL_REDIS_URL_SECRET_ARN"):

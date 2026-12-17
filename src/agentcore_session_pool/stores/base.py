@@ -159,3 +159,12 @@ class SessionStore(Protocol):
         callers share it. Sending the same return again changes nothing."""
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState: ...
+
+    # The keepers' lead: every process may run a Keeper, and the one that leads does
+    # the keeping. Like the schedule, a store with a clock of its own times it by that.
+    def lead(self, holder: str, now: float, ttl_s: float) -> bool:
+        """Take the lead, or keep it, for ttl_s from now. False, and nothing changes,
+        while another holder's lead has not run out."""
+
+    def resign(self, holder: str) -> None:
+        """Give the lead up, if holder has it, so another can take it at once."""

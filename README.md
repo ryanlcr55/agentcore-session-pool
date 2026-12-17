@@ -127,10 +127,12 @@ pool.join(timeout=10)
 ```python
 from agentcore_session_pool import Keeper
 
-Keeper(pool).start()  # 每 5 秒一個 tick；stop = Keeper(pool).start(); stop.set() 停止
+keeper = Keeper(pool)
+keeper.start()  # 每 5 秒一個 tick
+keeper.stop()   # 程式結束時：等手上的 tick 做完，把負責權交給別的 process（沒呼叫的話，結束時自動做）
 ```
 
-多個 process 共用 Redis 時，`Keeper` 只能在其中一個 process 啟動，否則每個都會各自補足 `min_free`。
+多個 process 共用 Redis 時，每個 process 都可以啟動 `Keeper`。它們透過 Redis 輪流負責：同一時間只有一個在保溫，其他的 tick 什麼都不做（`tick()` 回傳 `False`）。負責的 process 停下來時會立刻交出；當掉時，負責權到期後（`Keeper(pool, lead_ttl_s=30)`），其他 process 在下一個 tick 接手，預設最多約 35 秒。每個 `Keeper` 有自己的身分，所以一個 process 建一個就好，不要每次 tick 都新建：新建的要等前一個的負責權到期才能接手。`keeper.leading` 是它最近一個 tick 有沒有負責；換手時寫一行 INFO log。`lead_ttl_s` 要比最慢的 ping 長：tick 裡每開一個新 session 前續約一次，卡在一個 ping 上太久的話，負責權會被別人接走，對方會再補一次，多開的 session 閒置到逾時才消失。
 
 #### Serverless：用 Terraform 開關
 
@@ -154,14 +156,14 @@ module "keep_warm" {
 }
 ```
 
-- **同一時間只有一個 tick。** Lambda 的 reserved concurrency 是 1，所以不需要另外選出負責的 process。排程用非同步方式呼叫 Lambda（AWS 文件）。上一個 tick 還沒跑完時，新的呼叫會被節流，Lambda 會在 60 秒內（event 的最長保留時間）再試：它會晚一點、緊接著上一個 tick 執行，超過 60 秒就丟掉。tick 失敗則不重跑，因為下一個 tick 一分鐘後就到。
+- **同一時間只有一個 tick。** Lambda 的 reserved concurrency 是 1。每個執行環境的 `Keeper` 用同一個名字（`Keeper(pool, name=...)`），共用負責權，所以 tick 被函式逾時中斷時，下一次呼叫不必等它到期（那個 tick 借來還沒還的 session，租約到期後照常被收回、停掉）。tick 失敗時保留同一個池：Redis 恢復後，池會補送斷線期間沒送到的歸還；只有 Redis 位址（例如輪換過的密碼）變了才重建。常駐服務裡也有 `Keeper` 在負責的話，Lambda 的 tick 什麼都不做，回傳的 `led` 是 0。排程用非同步方式呼叫 Lambda（AWS 文件）。上一個 tick 還沒跑完時，新的呼叫會被節流，Lambda 會在 60 秒內（event 的最長保留時間）再試：它會晚一點、緊接著上一個 tick 執行，超過 60 秒就丟掉。tick 失敗則不重跑，因為下一個 tick 一分鐘後就到。
 - **reserved concurrency 需要帳號有餘裕。** Lambda 要求帳號至少留 100 個不保留的並行數。並行上限只有 10 的新帳號，要先申請提高上限才能部署。
 - **`min_free` 最多 20。** tick 會一個接一個開新 session，每個約 2 秒（實測冷啟動），整個 tick 要在函式逾時 50 秒內做完。每次 AWS 呼叫最多等 3 秒連線、10 秒回應，重試一次，所以一個卡住的呼叫只會讓那個 session 失敗，不會拖垮整個 tick。
 - **排程停止後，session 自然閒置到逾時、被 AWS 回收**，不需要另外收尾。
 - **`lead_s` 預設 120 秒**，大於兩個 tick 的間隔（1 分鐘），才不會有 session 在兩個 tick 之間變得不能借。
 - **停止 session 在 tick 裡同步完成。** handler 的池設定 `background_threads=0`，因為 Lambda 在 handler 回傳後就會凍結。
 - `pool_config` 的 `capacity`、`max_new_sessions_per_s` 要和應用程式相同：這兩個數字透過 Redis 共用。
-- **警報。** Lambda 的 `Errors` 代表 tick 失敗（例如 Redis 連不上；失敗後下一次會重新讀取連線字串，所以輪換密碼後會自己恢復）。tick 根本沒執行時 `Errors` 是 0，所以還要看：排程的 `TargetErrorCount`、`InvocationDroppedCount`（`AWS/Scheduler`），以及 Lambda 的 `AsyncEventsDropped`。
+- **警報。** Lambda 的 `Errors` 代表 tick 失敗（例如 Redis 連不上；失敗時會重新讀取連線字串，輪換過密碼的話下一次就用新的連線）。tick 根本沒執行時 `Errors` 是 0，所以還要看：排程的 `TargetErrorCount`、`InvocationDroppedCount`（`AWS/Scheduler`），以及 Lambda 的 `AsyncEventsDropped`。
 - **VPC。** 函式要連得到 Redis，並透過 NAT gateway 或 VPC endpoint 連到：`bedrock-agentcore`（ping、停止 session）、`bedrock-agentcore-control`（讀 runtime 的逾時設定；`pool_config` 自己寫了 `session.idle_timeout_s` 與 `max_lifetime_s` 就不需要）、用 secret 時的 `secretsmanager`。
 - 驗證到哪裡：`terraform test`（`examples/keep-warm/tests/`，用模擬的 AWS provider，不建立任何東西）檢查開啟、關閉、VPC 加 Secrets Manager 三種用法，以及三種錯誤設定會被擋下；CI 也會跑。`handler.py` 打包成 zip 後，接本機的 Redis 實際執行過 tick（runtime 用替身），保溫的 session 會借給應用程式的池。**還沒有部署到 AWS 上執行過。**
 
@@ -185,10 +187,10 @@ pool = SessionPool(cfg, runtime, store=store)
 - **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
 - **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
 - **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
-- **保溫。** `Keeper` 只在一個地方執行：serverless 用上面「保溫」的 Terraform 範例（同一時間只會有一個 tick）；常駐的服務只在一個 process 啟動。每個 process 都啟動的話，會各自補足 `min_free`，多開 session。
+- **保溫。** 每個 process 都可以啟動 `Keeper`，同一時間只有一個在做事，負責權記在 Redis，用 Redis 的時鐘計時。serverless 用上面「保溫」的 Terraform 範例。
 - **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。
 - **叢集。** 一個池的 key 都在同一個 hash slot。`from_url` 建立的是一般的 client，適用於單機、主從，以及只有一個分片的叢集；多個分片的叢集要自己建立 redis-py 的 `RedisCluster` 再傳入 `RedisStore(client, name=...)`（一般的 client 連到別的分片會收到 `MOVED`，這是 Redis 文件記載的行為）。
-- **測試過的環境。** Redis 7.4：單機、叢集模式，以及透過 `RedisCluster` client 連到單一節點的叢集，都通過全部共用測試。多個分片的叢集、Amazon ElastiCache、MemoryDB 與 Valkey 還沒有實測；如果它不允許 script 讀取時間，建立 store 時加上 `server_time=False`，速率限制改用各台機器的時鐘（時鐘每差 50 毫秒，同一瞬間會多放行 1 個新 session）。
+- **測試過的環境。** Redis 7.4：單機、叢集模式，以及透過 `RedisCluster` client 連到單一節點的叢集，都通過全部共用測試。多個分片的叢集、Amazon ElastiCache、MemoryDB 與 Valkey 還沒有實測；如果它不允許 script 讀取時間，建立 store 時加上 `server_time=False`，速率限制與 `Keeper` 的負責權改用各台機器的時鐘（時鐘每差 50 毫秒，同一瞬間會多放行 1 個新 session；負責權換手的時間則會提早或延後，差的就是兩台機器的時鐘差）。
 - 連線字串有密碼時，從環境變數或 Secrets Manager 讀取，不要寫進程式或設定檔；正式環境用 `rediss://`（TLS）。
 
 ### 在 AWS Lambda 裡呼叫
@@ -340,7 +342,6 @@ pool:
 這是 0.1 版（Alpha），請先在非正式環境評估。
 
 - **共用的 store 目前只有 Redis。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用 Redis store 才能跨執行環境重複使用。DynamoDB store 還沒有實作；要用其他儲存，可以自行實作 `SessionStore` Protocol。
-- **共用 store 時，`Keeper` 不會自己選出一個負責的 process。** 開保溫的話，用 `examples/keep-warm` 的排程執行，或只在一個 process 啟動它。
 - **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。

@@ -8,6 +8,7 @@ stale, and is skipped when it surfaces. Each reap compacts the stack.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections import deque
 
@@ -42,6 +43,8 @@ class MemoryStore:
         self._free: deque[_Entry] = deque()  # right end = most recently returned
         self._aged: dict[str, int] = {}  # free but past their max lifetime: never lent again
         self._new_sessions = Schedule()
+        self._leader: str | None = None
+        self._lead_ends = -math.inf
         self._lock = threading.Lock()
 
     # -- helpers (call with the lock held) -----------------------------
@@ -238,6 +241,18 @@ class MemoryStore:
     def return_grant(self, grant: Grant) -> None:
         with self._lock:
             self._new_sessions.give_back(grant)
+
+    def lead(self, holder: str, now: float, ttl_s: float) -> bool:
+        with self._lock:
+            if self._leader not in (None, holder) and now < self._lead_ends:
+                return False
+            self._leader, self._lead_ends = holder, now + ttl_s
+            return True
+
+    def resign(self, holder: str) -> None:
+        with self._lock:
+            if self._leader == holder:
+                self._leader, self._lead_ends = None, -math.inf
 
     def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         with self._lock:

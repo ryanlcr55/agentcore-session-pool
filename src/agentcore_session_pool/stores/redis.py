@@ -14,7 +14,8 @@ cluster keeps keys with the same tag on one node, where a script can reach them 
     stopping    zset  sessions on their way out, by last use
     stop_tried  zset  the same sessions, by the last attempt to stop them
     doomed      set   lent sessions to retire when they come back
-    meta        hash  token: the last lease token; next, seq: the new-session schedule
+    meta        hash  token: the last lease token; next, seq: the new-session schedule;
+                      leader, lead_ends: the keeper that leads, and until when
 
 Times go in as repr(float) and are kept and sent back as text with every digit. Lua's
 own number-to-text keeps 14 digits, a tenth of a millisecond at today's dates, and a
@@ -249,6 +250,23 @@ local seq = (kept[2] and tonumber(kept[2]) or tonumber(ARGV[6])) + 1
 call('HSET', meta, 'next', string.format('%.17g', slot + interval), 'seq', whole(seq))
 return {string.format('%.17g', wait), string.format('%.17g', slot), whole(seq)}
 """,
+    # holder, now, ttl, server_time -> 1 if holder leads now, else 0
+    "lead": """
+local now = num(ARGV[2])
+if ARGV[4] == '1' then
+  local time = call('TIME')
+  now = time[1] + time[2] / 1000000
+end
+local kept = call('HMGET', meta, 'leader', 'lead_ends')
+if kept[1] and kept[1] ~= ARGV[1] and num(kept[2]) > now then return 0 end
+call('HSET', meta, 'leader', ARGV[1], 'lead_ends', string.format('%.17g', now + num(ARGV[3])))
+return 1
+""",
+    # holder
+    "resign": """
+if call('HGET', meta, 'leader') == ARGV[1] then call('HDEL', meta, 'leader', 'lead_ends') end
+return 1
+""",
     # slot, seq
     "return_grant": """
 local seq = call('HGET', meta, 'seq')
@@ -295,9 +313,9 @@ class RedisStore:
         down before it gives up. from_url() makes one that gives up quickly.
         name: the pool. Processes with the same name on the same Redis share its
         sessions, so use one name per runtime endpoint.
-        server_time: time new sessions by Redis's clock, which every caller shares,
-        and not by each caller's own. False is for a Redis that does not let a script
-        read the time.
+        server_time: time new sessions and the keepers' lead by Redis's clock, which
+        every caller shares, and not by each caller's own. False is for a Redis that
+        does not let a script read the time.
         retry_after_s: after Redis could not be reached, fail every call at once for
         this long, then let one call try again while the rest still fail at once.
         Callers then do not each wait for a timeout of their own."""
@@ -449,6 +467,13 @@ class RedisStore:
             "snapshot", _num(idle_cutoff), _num(age_cutoff)
         )
         return PoolState(free, draining, leased, stopping)
+
+    def lead(self, holder: str, now: float, ttl_s: float) -> bool:
+        clock = int(self._server_time)
+        return bool(self._run("lead", holder, _num(now), _num(ttl_s), clock))
+
+    def resign(self, holder: str) -> None:
+        self._run("resign", holder)
 
     def _grant(self, now: float, interval_s: float, tolerance_s: float, book: bool) -> Any:
         # A schedule's count starts at the time in microseconds, not at zero: one made

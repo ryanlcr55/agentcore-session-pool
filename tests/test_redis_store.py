@@ -121,6 +121,14 @@ class RedisClusterContract(StoreContract, unittest.TestCase):
         took = [store.take_grant(now, 60.0, 0.0) for now in (0.0, 10.0**12, 500.0)]
         self.assertEqual([g is not None for g in took], [True, False, False])
 
+    def test_the_lead_is_timed_by_the_servers_clock(self):
+        # A caller whose clock runs far ahead must not take a lead that has not run out.
+        store = self.new_store(server_time=True)
+        self.assertTrue(store.lead("k1", 0.0, 60.0))
+        self.assertFalse(store.lead("k2", 10.0**12, 60.0))
+        store.resign("k1")
+        self.assertTrue(store.lead("k2", 0.0, 60.0))
+
 
 @needs_server
 class SameAsMemoryStore(OnRedis, unittest.TestCase):
@@ -156,6 +164,8 @@ class SameAsMemoryStore(OnRedis, unittest.TestCase):
             self.keep_warm: 2,
             self.grant: 3,
             self.return_grant: 2,
+            self.lead: 3,
+            self.resign: 1,
             lambda: self.same(lambda s: s.stops_due(self.now, 30.0), sorted): 2,
             lambda: self.same(lambda s: s.flush(self.now), sorted): 1,
             lambda: self.same(lambda s: s.reap(self.now, self.IDLE), self.reaped_seen): 4,
@@ -194,6 +204,14 @@ class SameAsMemoryStore(OnRedis, unittest.TestCase):
     def hold(self, leases):
         if leases[0] is not None:
             self.held.append(leases)
+
+    def lead(self):
+        holder, ttl = self.rng.choice(["k1", "k2", "k3"]), self.rng.choice([5.0, 30.0, 300.0])
+        self.same(lambda s: s.lead(holder, self.now, ttl))
+
+    def resign(self):
+        holder = self.rng.choice(["k1", "k2", "k3"])
+        self.same(lambda s: s.resign(holder))
 
     def register(self):
         name, self.made = f"s{self.made}", self.made + 1
@@ -667,6 +685,15 @@ class ManyProcesses(OnRedis, unittest.TestCase):
                     w.stderr.close()
         self.assertEqual([w.returncode for w in workers], [0] * processes, [e for _, e in out])
         return [json.loads(stdout) for stdout, _ in out]
+
+    def test_keepers_in_every_process_keep_min_free_once_between_them(self):
+        results = self.together("keep", "agent", 1.5, 5)
+        self.assertEqual(sum(r["prewarmed"] for r in results), 5, results)
+        self.assertTrue(all(r["stopped"] for r in results), results)
+        self.assertEqual(self.new_store("agent").snapshot(ANY, ANY).free, 5)
+        # The last one to lead handed the lead over when it stopped.
+        meta = f"{self.prefix}:{{agent}}:meta"
+        self.assertEqual(self.client.hmget(meta, "leader", "lead_ends"), [None, None])
 
     def test_processes_never_hold_the_same_session_at_once(self):
         store = self.new_store("agent")

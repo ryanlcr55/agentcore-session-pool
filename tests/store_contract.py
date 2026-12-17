@@ -24,7 +24,7 @@ ANY = float("-inf")  # a cutoff that rules nothing out
 PROTOCOL = {
     "acquire", "register", "renew", "release", "pop_draining", "stopped", "stops_due",
     "lease_due", "reap", "mark_recreated", "flush", "snapshot",
-    "take_grant", "book_grant", "return_grant",
+    "take_grant", "book_grant", "return_grant", "lead", "resign",
 }  # fmt: skip
 
 
@@ -462,3 +462,32 @@ class StoreContract:
         for w in workers:
             w.join(30)
         self.assertEqual(errors, [])
+
+    # -- the keeper's lead ------------------------------------------------
+    def test_one_holder_leads_at_a_time(self):
+        self.assertTrue(self.store.lead("k1", 0.0, 30.0))
+        self.assertFalse(self.store.lead("k2", 1.0, 30.0))
+        self.assertTrue(self.store.lead("k1", 10.0, 30.0))  # kept: now until 40
+        self.assertFalse(self.store.lead("k2", 39.0, 30.0))
+        self.assertTrue(self.store.lead("k2", 40.0, 30.0))  # k1's ran out
+        self.assertFalse(self.store.lead("k1", 41.0, 30.0))
+
+    def test_a_lead_given_up_can_be_taken_at_once(self):
+        self.assertTrue(self.store.lead("k1", 0.0, 30.0))
+        self.store.resign("k1")
+        self.assertTrue(self.store.lead("k2", 1.0, 30.0))
+
+    def test_only_the_holder_can_give_up_the_lead(self):
+        self.assertTrue(self.store.lead("k1", 0.0, 30.0))
+        self.store.resign("k2")
+        self.store.resign("k2")
+        self.assertFalse(self.store.lead("k2", 1.0, 30.0))
+
+    def test_the_lead_leaves_the_sessions_alone(self):
+        self.add_free("s1")
+        self.assertTrue(self.store.lead("k1", 0.0, 30.0))
+        self.assertEqual((self.counts(), self.stopping()), ((1, 0, 0), 0))
+        self.assertEqual(self.store.flush(1.0), ["s1"])
+        self.assertFalse(self.store.lead("k2", 2.0, 30.0))  # a flush keeps the lead
+        self.store.resign("k1")
+        self.assertEqual((self.counts(), self.stopping()), ((0, 0, 0), 1))

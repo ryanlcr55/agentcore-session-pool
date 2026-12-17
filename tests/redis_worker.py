@@ -13,7 +13,7 @@ import os
 import sys
 import time
 
-from agentcore_session_pool import SessionPool, from_dict
+from agentcore_session_pool import Keeper, SessionPool, from_dict
 from agentcore_session_pool.stores.redis import RedisStore
 
 ANY = float("-inf")
@@ -26,6 +26,7 @@ class Runtime:
         return 900.0, 28800.0
 
     def ping(self, session_id):
+        time.sleep(0.01)  # long enough for keepers to overlap
         return False
 
     def stop(self, session_id):
@@ -81,14 +82,29 @@ def crash(store, folder, lease_ttl_s):
     os._exit(0)  # no cleanup of any kind: the lease is simply never given back
 
 
+def keep(store, folder, seconds, min_free):
+    """Run a keeper, as every process of a service may, for a while; then stop it."""
+    config = from_dict(
+        {
+            "pool": {"capacity": 20, "max_new_sessions_per_s": None},
+            "keep_warm": {"min_free": int(min_free)},
+        }
+    )
+    pool = SessionPool(config, Runtime(), store=store, background_threads=0)
+    keeper = Keeper(pool, lead_ttl_s=1.0)
+    keeper.start(tick_s=0.05)
+    time.sleep(float(seconds))
+    stopped = keeper.stop(timeout=5)
+    return {"prewarmed": pool.stats.prewarmed, "stopped": stopped}
+
+
 def main(mode, url, prefix, name, folder, *args):
     store = RedisStore.from_url(url, name, prefix=prefix)
     os.close(os.open(os.path.join(folder, f"ready-{os.getpid()}"), os.O_CREAT | os.O_EXCL))
     while not os.path.exists(os.path.join(folder, "go")):
         time.sleep(0.001)
-    print(
-        json.dumps({"borrow": borrow, "grants": grants, "crash": crash}[mode](store, folder, *args))
-    )
+    modes = {"borrow": borrow, "grants": grants, "crash": crash, "keep": keep}
+    print(json.dumps(modes[mode](store, folder, *args)))
 
 
 if __name__ == "__main__":
