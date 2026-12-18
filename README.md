@@ -12,6 +12,10 @@ active-session quota.
 
 Status: 0.1.0, Alpha. Python 3.11 or later. Evaluate it outside production first.
 
+This is an independent project. It is not affiliated with, endorsed by, or supported by
+Amazon Web Services. Amazon Bedrock and AgentCore are trademarks of Amazon.com, Inc. or
+its affiliates.
+
 ## The problem
 
 AgentCore Runtime starts a dedicated microVM for each `runtimeSessionId`. Most consumer
