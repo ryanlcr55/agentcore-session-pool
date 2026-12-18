@@ -23,17 +23,19 @@ def test_public_names_resolve() -> None:
 
 
 def test_boto3_redis_and_opentelemetry_are_optional() -> None:
-    # BotoRuntime, RedisStore, DynamoDBStore and instrument_opentelemetry import them when
-    # used, so the core works without the [aws], [redis], [dynamodb] and [otel] extras.
+    # BotoRuntime, RedisStore, DynamoDBStore, PostgresStore and instrument_opentelemetry
+    # import them when used, so the core works without the [aws], [redis], [dynamodb],
+    # [postgres] and [otel] extras.
     requires = metadata.requires("agentcore-session-pool") or []
     core = [r.lower() for r in requires if "extra ==" not in r]
-    assert not any(r.startswith(("boto3", "redis", "opentelemetry")) for r in core)
+    assert not any(r.startswith(("boto3", "redis", "opentelemetry", "psycopg")) for r in core)
 
 
-def test_importing_the_package_loads_neither_boto3_nor_redis() -> None:
+def test_importing_the_package_loads_no_optional_dependency() -> None:
     code = "import sys, agentcore_session_pool as p; p.RedisStore; p.BotoRuntime; "
-    code += "p.DynamoDBStore; "
-    code += "print(sorted({'boto3', 'botocore', 'redis'} & set(sys.modules)))"
+    code += "p.DynamoDBStore; p.PostgresStore; "
+    optional = "{'boto3', 'botocore', 'redis', 'psycopg', 'psycopg_pool'}"
+    code += f"print(sorted({optional} & set(sys.modules)))"
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert out.stdout.strip() == "[]"
 
@@ -44,3 +46,11 @@ def test_the_dynamodb_extra_brings_boto3() -> None:
     # 1.45: botocore's standard retry waits at most 25 ms for DynamoDB, which the README
     # and DynamoDBStore.from_table promise (checked in botocore/retries/standard.py).
     assert any(r.startswith("boto3>=1.45") for r in dynamodb), requires
+
+
+def test_the_postgres_extra_leaves_libpq_to_the_application() -> None:
+    # A library depends on psycopg alone: the application picks psycopg[binary], psycopg[c]
+    # or a system libpq (psycopg's installation docs). drain() came in psycopg-pool 3.3.
+    requires = metadata.requires("agentcore-session-pool") or []
+    postgres = [r.lower().split(";")[0].strip() for r in requires if "extra == 'postgres'" in r]
+    assert sorted(postgres) == ["psycopg-pool>=3.3", "psycopg>=3.2"], requires

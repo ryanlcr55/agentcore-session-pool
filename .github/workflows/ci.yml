@@ -46,10 +46,25 @@ jobs:
         image: amazon/dynamodb-local:latest
         ports:
           - 8000:8000
+      # PostgresStore is tested on a real PostgreSQL, the same way: with TEST_POSTGRES_URL
+      # set, those tests fail if it cannot be reached. They keep to a schema of their own.
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: pool
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d pool"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     env:
       TEST_REDIS_URL: redis://localhost:6379/0
       TEST_REDIS_CLUSTER_URL: redis://127.0.0.1:6380/0
       TEST_DYNAMODB_URL: http://127.0.0.1:8000
+      TEST_POSTGRES_URL: postgresql://postgres:test@127.0.0.1:5432/pool
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -70,8 +85,9 @@ jobs:
       - run: pytest --cov --cov-report=term --cov-fail-under=80
 
   core-only:
-    # The base install must work without the [aws], [redis], [dynamodb] and [otel] extras:
-    # boto3, redis and opentelemetry are imported only when the part that needs them is used.
+    # The base install must work without the [aws], [redis], [dynamodb], [postgres] and [otel]
+    # extras: boto3, redis, psycopg and opentelemetry are imported only when the part that
+    # needs them is used.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,7 +95,7 @@ jobs:
         with:
           python-version: "3.11"
       - run: python -m pip install . pytest
-      - run: python -c "import importlib.util as u; assert not any(u.find_spec(m) for m in ('boto3', 'redis', 'opentelemetry'))"
+      - run: python -c "import importlib.util as u; assert not any(u.find_spec(m) for m in ('boto3', 'redis', 'psycopg', 'psycopg_pool', 'opentelemetry'))"
       - run: pytest
 
   build:

@@ -13,6 +13,7 @@ from .base import (
 )
 from .dynamodb import DynamoDBStore
 from .memory import MemoryStore
+from .postgres import PostgresStore
 from .redis import RedisStore
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "Lease",
     "MemoryStore",
     "PoolState",
+    "PostgresStore",
     "ReapResult",
     "RedisStore",
     "ReleaseResult",

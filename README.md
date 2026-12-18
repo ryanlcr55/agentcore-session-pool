@@ -47,6 +47,7 @@ session 池讓請求重複使用還活著的 session。需要的 session 數取�
 pip install "agentcore-session-pool[aws]"         # 含 boto3，使用內建的 BotoRuntime
 pip install "agentcore-session-pool[aws,redis]"   # 再加上 Redis：多個 process 共用一個池
 pip install "agentcore-session-pool[aws,dynamodb]"  # 或用 DynamoDB 共用一個池（不需要 VPC）
+pip install "agentcore-session-pool[aws,postgres]" "psycopg[binary]"  # 或用已經在跑的 PostgreSQL
 pip install "agentcore-session-pool[aws,otel]"    # 再加上 OpenTelemetry 的指標輸出
 pip install agentcore-session-pool                # 只裝核心（依賴 PyYAML），自己實作 RuntimeClient
 ```
@@ -188,6 +189,21 @@ module "keep_warm" {
 - **VPC。** 函式要連得到 Redis，並透過 NAT gateway 或 VPC endpoint 連到：`bedrock-agentcore`（ping、停止 session）、`bedrock-agentcore-control`（讀 runtime 的逾時設定；`pool_config` 自己寫了 `session.idle_timeout_s` 與 `max_lifetime_s` 就不需要）、用 secret 時的 `secretsmanager`。
 - 驗證到哪裡：`terraform test`（`examples/keep-warm/tests/`，用模擬的 AWS provider，不建立任何東西）檢查開啟、關閉、VPC 加 Secrets Manager 三種用法，以及三種錯誤設定會被擋下；CI 也會跑。`handler.py` 打包成 zip 後，接本機的 Redis 實際執行過 tick（runtime 用替身），保溫的 session 會借給應用程式的池。**還沒有部署到 AWS 上執行過。**
 
+### 選哪一種 store
+
+| | 記憶體（預設） | Redis | DynamoDB | PostgreSQL |
+| --- | --- | --- | --- | --- |
+| 幾個 process 共用 | 一個 | 多個 | 多個 | 多個 |
+| 要不要 VPC | 不用 | 要（ElastiCache 在 VPC 裡） | 不用 | 看資料庫在哪裡（RDS 在 VPC 裡） |
+| 速率限制與 Keeper 負責權的時鐘 | 自己的 | Redis 的 | 各台機器的 | PostgreSQL 的 |
+| 一次借還（本機量測） | 不經網路 | p50 0.43 毫秒、p99 0.54 毫秒 | DynamoDB Local：p50 4 毫秒、p99 12 毫秒 | p50 0.78 毫秒、p99 1.07 毫秒 |
+| 一個池的吞吐量上限 | 單執行緒每秒 60 萬次以上（本機） | 沒量過上限；本機 8 個執行緒每秒約 6,000 次借還 | 每個池名稱每秒約 160 次借還（由 DynamoDB 的 partition 上限算出） | 沒量過上限；本機 8 個執行緒每秒約 3,300 次借還 |
+| 沒有流量時的費用 | 無 | 節點常駐（金額沒查） | 按請求計費；有流量的 process 整理時的讀取約每月 US$0.45 | 用既有的資料庫，沒有另外的費用（多一點負載） |
+| store 壞掉時 | 不會（在 process 裡） | 改開新 session（冷啟動），歸還記下來恢復後補送 | 同左 | 同左 |
+| 實測到哪裡 | 全部測試 | Redis 7.4 單機與單節點叢集 | 只在 DynamoDB Local | 只在本機 PostgreSQL 17 |
+
+「本機量測」是在同一台 Mac 上對 Docker 裡的伺服器量的（單執行緒 450 次、8 個執行緒各 450 次），只能拿來互相比較，不代表雲端上的延遲。
+
 ### 多個 process 共用一個池（Redis）
 
 沒有指定 store 時，池只存在一個 process 裡。多台機器、多個 worker 或多個 Lambda 執行環境要共用同一批 session，就把 session 清單放進 Redis：
@@ -275,6 +291,100 @@ resource "aws_dynamodb_table" "session_pool" {
 - **prefork。** `from_table` 建立的 store 在 fork 出來的子 process 第一次呼叫時會自己建立新的 client；自己傳入 client 的話，要在 fork 之後再建立 store。
 - **測試過的環境。** 只在 DynamoDB Local 3.3 上跑過全部共用測試、與記憶體版的隨機比對，以及多 process 的測試（不重複借出、共用一個速率、Keeper 只有一個在做事、當掉的 process 的租約被收回）。在 DynamoDB Local 上，一次借還（借出加歸還）p50 4.0 毫秒、p99 12 毫秒（本機、500 次）；**真的 DynamoDB 還沒有測過**：延遲、transaction 衝突的頻率（見上）、實際的限流行為與帳單上的用量都還沒有實測。
 
+### 多個 process 共用一個池（PostgreSQL）
+
+已經在用 PostgreSQL（例如 RDS、Aurora），不想為了池再多維運 Redis 或 DynamoDB，可以把 session 清單放進 PostgreSQL。
+
+```bash
+pip install "agentcore-session-pool[aws,postgres]" "psycopg[binary]"
+```
+
+`[postgres]` 只裝 `psycopg` 與 `psycopg-pool`，不指定 libpq 從哪裡來：這是 psycopg 文件對函式庫的建議，由應用程式決定。Lambda 與一般容器用 `psycopg[binary]`（自帶 libpq）；系統已經有 libpq 的話可以只裝 `psycopg`，或用 `psycopg[c]`。
+
+```python
+import os
+
+from agentcore_session_pool import PostgresStore
+
+runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+store = PostgresStore.from_url(os.environ["POOL_DATABASE_URL"], name="my-agent")
+pool = SessionPool(cfg, runtime, store=store)
+```
+
+**表要先建好。** store 只讀寫資料列，不會在借還的路上執行 DDL。可以呼叫一次 `store.create_tables()`（可以重複執行，多個 process 同時執行也沒問題；需要在資料庫上 `CREATE` 的權限），或把下面的 DDL 放進自己的 migration。預設的 schema 是 `agentcore_session_pool`，`PostgresStore.from_url(..., schema="...")` 可以換：
+
+```sql
+CREATE SCHEMA IF NOT EXISTS agentcore_session_pool;
+
+CREATE TABLE IF NOT EXISTS agentcore_session_pool.sessions (
+    pool        text             NOT NULL,
+    session     text             NOT NULL,
+    state       text             NOT NULL CHECK (state IN ('F', 'A', 'L', 'S')),
+    created     double precision NOT NULL,
+    used        double precision NOT NULL,
+    token       bigint           NOT NULL,
+    owner       text,
+    lease_ends  double precision,
+    stop_tried  double precision,
+    doomed      boolean          NOT NULL DEFAULT false,
+    PRIMARY KEY (pool, session)
+);
+-- Borrowing (the latest free first), draining (the oldest), idling out
+CREATE INDEX IF NOT EXISTS sessions_by_use ON agentcore_session_pool.sessions (pool, state, used);
+-- Leases running out
+CREATE INDEX IF NOT EXISTS sessions_leased ON agentcore_session_pool.sessions (pool, lease_ends)
+    WHERE state = 'L';
+
+CREATE TABLE IF NOT EXISTS agentcore_session_pool.pools (
+    pool       text             PRIMARY KEY,
+    held       integer          NOT NULL DEFAULT 0,
+    next_slot  double precision,
+    last_slot  double precision,
+    seq        bigint,
+    grant_mark bigint,
+    leader     text,
+    lead_ends  double precision
+);
+
+CREATE TABLE IF NOT EXISTS agentcore_session_pool.schema_version (
+    version     integer     PRIMARY KEY,
+    applied_at  timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO agentcore_session_pool.schema_version (version) VALUES (1) ON CONFLICT DO NOTHING;
+```
+
+`schema_version` 記錄表的版本（目前是 1），之後表的結構有改變時靠它升級；`store.schema_version()` 會回傳目前的版本，沒有表時回傳 `None`，部署時可以用來檢查。
+
+- **同一個資料庫、同一個 schema 上 `name` 相同的 process 共用一個池**，和 Redis、DynamoDB 一樣：`capacity` 與 `max_new_sessions_per_s` 是所有 process 加起來的上限，一個 runtime endpoint 用一個 `name`。一組表可以放很多個池。
+- **不會重複借出。** 每個操作是一個 SQL 指令、一個 transaction、一次來回（READ COMMITTED）。借出時用 `FOR UPDATE SKIP LOCKED` 鎖住要借的那一個 session：同時借用的人不會互相等待，也不會借到同一個。名額記在池的那一列（`held`），新增 session 時以條件更新加一，PostgreSQL 會在等到這一列的鎖之後，用最新的值重新檢查條件，所以多個 process 加起來不會超過 `capacity`；確認停掉、閒置逾時忘掉 session 時在同一個指令裡減一。實測：4 個 process 搶 3 個 session、各借還 300 次，沒有任何一次同時持有；6 個 process 一起反覆新增、停掉，`capacity` 3 從沒超過；8 個與 32 個執行緒同時借同樣數量的閒置 session，每個都借到、沒有重複。
+- **權限。** 執行時只需要：schema 的 `USAGE`；`sessions` 與 `pools` 的 `SELECT`、`INSERT`、`UPDATE`、`DELETE`；`schema_version` 的 `SELECT`（已用只有這些權限的角色實測）。`create_tables()` 另外需要建立 schema 與表的權限，可以交給管理資料庫的人先執行上面的 DDL。
+- **連線。** `from_url` 開兩個 psycopg 連線池：借用用的最多 `max_connections` 條（預設 20），歸還（`release`、`stopped`）另外最多 `max(2, max_connections // 10)` 條，和 Redis 版一樣，負載高時歸還不會排在借用後面。連線都在用時，呼叫最多等 `timeout_s`（預設 0.5 秒）；等不到算 store 太忙（`StoreBusy`），借用照池的規則等待，不開新 session。連線池從 1 條開始、一次多開一條，同時湧入的請求等它長大時也算太忙；只有連線嘗試失敗、或池裡一條連線都沒有時才算連不上（實測 300 個請求同時湧入、每次連線 50 毫秒：300 個都借到，沒有一次算成連不上；修正前有 24 次）。每個 process 最多開 `max_connections` 加上歸還用的連線，乘上 process 數要低於資料庫的 `max_connections`（用 RDS Proxy 時是 proxy 的上限）。
+- **時鐘。** 速率限制與 `Keeper` 的負責權用 PostgreSQL 的時鐘（`clock_timestamp()`），不受各台機器時鐘差異影響；租約到期用各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`。資料庫不允許的話，`server_time=False` 改用各台機器的時鐘。時間存成 `double precision`，和 Python 的 float 完全相同，不會因為四捨五入提早或延後。
+- **PostgreSQL 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。連不上（連線錯誤、伺服器關閉或重新啟動、`statement_timeout` 逾時、資源不足）時，之後的 1 秒內（`retry_after_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連線在執行中斷掉時（伺服器重新啟動、閒置的連線被 NAT 遺忘），換一條新的連線重送一次；伺服器關閉或重新啟動（`AdminShutdown` 等）時，同時換掉池裡其他的連線，只是一條連線斷掉則不動其他連線。PostgreSQL 有回應的錯誤（權限不足、表不存在、唯讀的 replica）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。等鎖逾時、deadlock、serialization failure 會隨機退避後重試，最多 4 次、總共最多約 28 毫秒，還是不行才算 `StoreBusy`。實測（本機）：PostgreSQL 重新啟動（`docker restart`，約 0.3 秒）時，約 1.5 秒內的借出是新開的 session（5 次都是），之後恢復重複使用，期間歸還的 session 都回到池裡。
+- **資料庫卡住時，每個呼叫最多約 `timeout_s` 的兩倍（再加 0.2 秒）。** `statement_timeout` 是伺服器自己計時的：伺服器整個凍結（VM 暫停、儲存卡住），或中間的 RDS Proxy 在 failover 時把查詢留著等（最多 `ConnectionBorrowTimeout`，預設 2 分鐘；它會不會轉送取消請求，文件沒有寫），它都管不到；TCP 也還有回應，`tcp_user_timeout` 不會觸發。所以 store 自己計時：等連線最多 `timeout_s`（等不到算太忙），拿到連線之後，指令另外有 `timeout_s` 加 0.2 秒；到時還沒有回應，就由一個監看執行緒關閉那條連線的 socket（`shutdown` 一個在指令開始時複製的檔案描述子，原本的留給 psycopg 自己關），呼叫立刻失敗、算連不上，那條連線關掉、由連線池換掉。只有用完自己整段時間的指令才算連不上，等連線花掉的時間不算（實測 4 條連線、12 個執行緒、每個指令 0.1–0.4 秒：沒有一次算成連不上、沒有借出後被丟下的租約；修正前 28 次）。這種呼叫不重送：可能已經執行過。連線斷掉後的重送也要呼叫還有時間才做，所以重送最多再多一段指令的時間。實測（本機，`docker pause`，30 個執行緒借還）：最慢的呼叫 0.73 秒（修正前 8.07 秒）。複製檔案描述子每次約 0.5 微秒（一次借還約 0.5 毫秒）。自己傳入連線池時，`timeout_s` 沒給就用連線池的 `timeout`（psycopg_pool 預設 30 秒），建議明確給。
+- **網路不通、沒有回應時。** `statement_timeout` 是伺服器端的設定，封包整個不見時管不到。`from_url` 在連線上設了 `tcp_user_timeout`（`timeout_s` 的兩倍，至少 1 秒）與 TCP keepalive：在 Linux 上（包括 Lambda），送出的資料這麼久沒有收到確認，連線就算斷掉。macOS 不支援 `tcp_user_timeout`，這種情況要等 TCP 自己放棄。**這種情況沒有實測過。**
+- **重送。** psycopg 自己不會重送。store 只在連線斷掉時重送一次，指令可能已經執行過，所以每個指令重送都不會做第二次，而是找出第一次做了什麼、照樣回答：
+  - 借出（`acquire`）、新增（`register`）、保溫的借出（`lease_due`）：比對 Python 產生的租約 token，拿回第一次借到的那個 session，不會多借。
+  - 歸還、收回逾時租約、flush、取出要停的 session（`pop_draining`）、到期要重試停止的（`stops_due`）：第一次改過的列會留下這次呼叫的隨機標記（存在 `token` 欄，那一列不是借出中時沒有其他用途），重送找到標記就回答同樣的結果（例如歸還回答 `freed`／`retired`，不會變成 `stale`）。
+  - 速率限制的名額（`take_grant`、`book_grant`）：池的那一列記下最後一次發名額的標記（`grant_mark`），重送拿回同一個名額，不會多用一個。
+  - 續約、確認停掉、`return_grant`、`mark_recreated`、`lead`／`resign`、`snapshot` 本身執行兩次結果相同。
+  - 例外：閒置逾時被刪掉的 session 重送後不會再列出來（列已經不在），池只少記 `idle_expired`／`stops_abandoned` 的次數，沒有其他影響。兩次之間別的 process 先拿了名額時，名額重送會再拿一個（第一個浪費掉，少開一個新 session）。第一次的指令在伺服器上還沒做完時（連線斷了、後端還在跑），重送看不到它，可能多借一個：它在租約到期後被收回、停掉。
+  - 這些都有測試：每個指令執行後讓回應遺失，看重送的回答與資料。
+- **RDS Proxy 與 PgBouncer。** 從 Lambda 連 RDS 時用 RDS Proxy。store 不用 `SET` 改連線狀態（RDS Proxy 遇到 `SET` 會把連線釘住，[RDS Proxy 文件](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html)），也不用 sequence、advisory lock、暫存表。逾時設定平常放在連線建立時的 `options` 參數裡，但 [RDS Proxy 的文件](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-connecting.html) 列出的 PostgreSQL 啟動參數是 `user`、`database`、`application_name`、`client_encoding`、`DateStyle`、`TimeZone`、`extra_float_digits`、`search_path`，`options` 不在其中（送了會怎樣，文件沒有寫）。所以 `from_url(..., server_timeouts=None)`（預設）遇到 RDS Proxy 的端點（`*.proxy-*.rds.amazonaws.com`）就不送 `options`；用自訂網域名稱連 proxy 時要自己給 `server_timeouts=False`。這時伺服器端的逾時改設在資料庫角色上：
+
+  ```sql
+  ALTER ROLE pool_app SET statement_timeout = '500ms';   -- timeout_s
+  ALTER ROLE pool_app SET lock_timeout = '100ms';        -- timeout_s 的五分之一
+  ALTER ROLE pool_app SET idle_in_transaction_session_timeout = '5s';
+  ```
+
+  RDS Proxy 的初始化查詢（`InitQuery`）不要用來設定：AWS CDK 的文件寫著它目前不支援 PostgreSQL。就算伺服器端沒有逾時，store 自己的期限（上一段）還是會讓每個呼叫在約 `timeout_s` 的兩倍內結束。另外，**`ConnectionBorrowTimeout` 要設短**（例如 1 秒）：它是 proxy 等可用連線的時間，failover 時查詢會被留著等這麼久，預設 2 分鐘；設短讓呼叫很快拿到錯誤（store 的期限一樣會切斷，但連線會被換掉）。預設不在伺服器上 prepare 指令（`prepared=False`）：本機量到 prepare 與否借還延遲相同（p50 0.78 與 0.86 毫秒），沒有理由冒釘住連線的風險。store 的每個指令都是獨立的 transaction，所以 PgBouncer 可以用 transaction 模式；PgBouncer 預設只接受它認得的啟動參數（見 PgBouncer 文件的 `ignore_startup_parameters`），`options` 可能被拒絕，這時也用 `server_timeouts=False` 加上 `ALTER ROLE`。**都還沒有實測的部分**：RDS Proxy 與 PgBouncer 實際連線、RDS Proxy 是否釘住 store 的連線、failover 時的行為、`ConnectionBorrowTimeout` 設短後的效果。
+- **自己傳入連線池時**，連線要是 autocommit 模式，並設定 `statement_timeout` 與 `lock_timeout`；那個池只給 store 用：store 靠「自己借出幾條連線」分辨連線都在用（忙）與連不上。
+- **吞吐量。** 一次借還是兩個指令（借出一個、歸還一個），各更新一列 session。名額與排程那一列只在新增 session、取得新 session 的名額、確認停掉、閒置逾時與 Keeper 換手時才寫，受每秒 25 個新 session 的上限約束。本機量到 8 個執行緒每秒約 3,300 次借還；真正的上限取決於資料庫的規格，**沒有量過**。
+- **prefork。** `from_url` 建立的 store 在 fork 出來的子 process 第一次呼叫時會自己建立新的連線池，父 process 的連線留給父 process（psycopg 不會在子 process 裡關掉它們）；自己傳入連線池的話，連線池和 store 都要在 fork 之後才建立：在 fork 之前建立的話，子 process 的第一次呼叫就會拋 `RuntimeError`，不會默默用到父 process 的連線。子 process 呼叫 `store.close()` 不會關掉父 process 的連線池。
+- **測試過的環境。** 只在本機的 PostgreSQL 17.12 上跑過全部共用測試、與記憶體版的隨機比對、多 process 的測試（不重複借出、不超過 `capacity`、共用一個速率、Keeper 只有一個在做事、當掉的 process 的租約被收回），以及 6 個 process 隨機 `kill -9` 84 次的混亂測試（結束後名額的計數與實際的 session 數一致，沒有重複借出，同時存在的 session 從沒超過 `capacity`）、32 個執行緒做所有操作 60 秒期間 `pg_terminate_backend` 8,140 次（沒有重複借出，名額計數一直與實際一致）。**RDS、Aurora、RDS Proxy、PgBouncer 都還沒有測過**，雲端上的延遲也沒有量過。
+- 連線字串有密碼時，從環境變數或 Secrets Manager 讀取，不要寫進程式或設定檔；正式環境加上 `sslmode=require`（或 `verify-full`）。
+
 ### 在 AWS Lambda 裡呼叫
 
 呼叫端本身是 Lambda 時，池建在 handler 外面，同一個執行環境之後的呼叫都沿用它（連同 Redis 的連線），並且用 `RedisStore`：
@@ -306,7 +416,7 @@ def handler(event, context):
         return json.loads(resp["response"].read())
 ```
 
-- **要用 `RedisStore` 或 `DynamoDBStore`。** 一般的 Lambda 一個執行環境一次只處理一個請求。用記憶體 store 的話，每個執行環境各有一個池：只有同一個執行環境的下一次呼叫能重複使用 session；`capacity` 與 `max_new_sessions_per_s` 也是每個執行環境各算各的，擋不住帳號每秒 25 個新 session 的上限；執行環境被 Lambda 回收時，它手上的 session 沒有人停，會一直佔著名額到閒置逾時。
+- **要用 `RedisStore`、`DynamoDBStore` 或 `PostgresStore`（經由 RDS Proxy）。** 一般的 Lambda 一個執行環境一次只處理一個請求。用記憶體 store 的話，每個執行環境各有一個池：只有同一個執行環境的下一次呼叫能重複使用 session；`capacity` 與 `max_new_sessions_per_s` 也是每個執行環境各算各的，擋不住帳號每秒 25 個新 session 的上限；執行環境被 Lambda 回收時，它手上的 session 沒有人停，會一直佔著名額到閒置逾時。
 - **背景執行緒會跟著凍結。** handler 回傳後 Lambda 就凍結執行環境，背景裡還沒做完的 `StopRuntimeSession` 要等下一次呼叫才繼續；執行環境被回收的話就不會做。
   - 池裡的 session 不受影響：要停的 session 在 Redis 裡記為「停止中」，30 秒後任何一個執行環境都會再試。實測讓一個 process 在歸還後、停止前被砍掉，另一個 process 在 30 秒後把它停掉了。
   - 不在池裡的 session（Redis 連不上時臨時開的，或 `on_exhausted: overflow` 開的）沒有記錄。它的停止沒做的話，會佔一個名額到閒置逾時（預設 15 分鐘）。
@@ -424,7 +534,7 @@ pool:
 
 這是 0.1 版（Alpha），請先在非正式環境評估。
 
-- **共用的 store 有 Redis 與 DynamoDB。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用 Redis 或 DynamoDB store 才能跨執行環境重複使用。DynamoDB store 只在 DynamoDB Local 上測過；要用其他儲存，可以自行實作 `SessionStore` Protocol。
+- **共用的 store 有 Redis、DynamoDB 與 PostgreSQL。** 沒有指定 store 時用的是記憶體 store：每個 process 有自己的池，`capacity` 和 `max_new_sessions_per_s` 都是每個 process 各自計算，所有 instance 加起來的 session 數要低於帳號名額、每秒新 session 數要低於 25。在 AWS Lambda 上，每個執行環境一次只處理一個請求，各自的池最多只有 1 個 session，要用共用的 store 才能跨執行環境重複使用。DynamoDB store 只在 DynamoDB Local 上測過，PostgreSQL store 只在本機的 PostgreSQL 17 上測過；要用其他儲存，可以自行實作 `SessionStore` Protocol。
 - **每秒上限只計算池自己新開的 session。** 借出的 session 如果其實已經被回收（假熱），AWS 會重新啟動 microVM，這不在計算內。
 - **prefork 伺服器**（例如 gunicorn `--preload`）：fork 出來的子 process 會從空的池開始，fork 之前的 session 留給父 process 使用。`Keeper` 要在 fork 之後才啟動。
 - **「實測結果」的數字不是用 `BotoRuntime` 量的**，而是另一份介面相同的實作。`BotoRuntime` 本身的每個操作已經對真實的 runtime 驗證過（2026-12-15，ap-northeast-1，Runtime V2）：讀取逾時設定、ping（新 session 回報冷啟動，同一個 session 第二次不是）、停止（停止後再 ping 是新的 microVM）、池的借還與 `flush`、Keeper 預先開 session。對已經不在的 session 呼叫停止，AWS 回 404，視為已停止；runtime 或 endpoint 名稱打錯時也是 404，但訊息不同，會當成錯誤，由池記錄原因並重試。
@@ -444,6 +554,10 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/0 pytest --cov
 # DynamoDBStore 的測試用 DynamoDB Local；沒設 TEST_DYNAMODB_URL 時會略過（測試用假的憑證，不會連到 AWS）
 docker run -d -p 127.0.0.1:8000:8000 amazon/dynamodb-local -jar DynamoDBLocal.jar -inMemory -sharedDb
 TEST_DYNAMODB_URL=http://127.0.0.1:8000 pytest --cov
+# PostgresStore 的測試需要一個真的 PostgreSQL；沒設 TEST_POSTGRES_URL 時會略過
+# 測試只用自己建立的 schema（pool_test_<亂數>），結束時刪掉，不碰資料庫裡的其他東西
+docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=test -e POSTGRES_DB=pool postgres:17-alpine
+TEST_POSTGRES_URL=postgresql://postgres:test@127.0.0.1:5432/pool pytest --cov
 ruff check . && ruff format --check .
 mypy
 ```

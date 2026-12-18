@@ -8,6 +8,7 @@ dynamic = ["version"]
 description = "Pool Amazon Bedrock AgentCore Runtime sessions like database connections: no cold starts, no idle sessions eating the account quota. Stateless agents only."
 readme = "README.md"
 requires-python = ">=3.11"
+authors = [{ name = "RyanLi", email = "lcrob55@gmail.com" }]
 dependencies = ["PyYAML>=6"]
 keywords = ["aws", "bedrock", "agentcore", "session", "pool", "cold-start"]
 classifiers = [
@@ -28,12 +29,17 @@ classifiers = [
 aws = ["boto3>=1.40"]
 dynamodb = ["boto3>=1.45"]  # botocore 1.45: a retry waits at most 25 ms
 redis = ["redis>=5"]
+# psycopg, not psycopg[binary]: an application chooses how it gets libpq (see the README).
+# psycopg-pool 3.3: ConnectionPool.drain()
+postgres = ["psycopg>=3.2", "psycopg-pool>=3.3"]
 otel = ["opentelemetry-api>=1.20"]
 dev = [
     "boto3>=1.40",
     "build>=1.2",
     "mypy==2.4.*",   # pinned: new releases add checks and would fail CI without a code change
     "opentelemetry-sdk>=1.20",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.3",
     "pytest>=8",
     "pytest-cov>=5",
     "redis>=5",
