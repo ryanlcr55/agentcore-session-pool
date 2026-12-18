@@ -153,7 +153,7 @@ class DynamoDBStore:
         answer. from_table() makes one that gives up quickly. In a process forked from
         the one that made it, make the client and the store again: a store given its
         client cannot.
-        table: made by create_tables(), or the Terraform in the README.
+        table: made by create_tables(), or the Terraform in docs/stores/dynamodb.md.
         name: the pool. Processes with the same name on the same table share its
         sessions, so use one name per runtime endpoint.
         outage_pause_s: after DynamoDB could not be reached, fail every call at once for
@@ -229,9 +229,9 @@ class DynamoDBStore:
     def create_tables(self) -> None:
         """Make the store's table (on-demand capacity), if it is not there yet, and wait
         until it is ready. For deploy time, not for every process at start: it needs
-        dynamodb:CreateTable, which the processes that only borrow should not have. The
-        README has the same table in Terraform. Safe to run again: a table that exists
-        already, or is being made, is left as it is."""
+        dynamodb:CreateTable, which the processes that only borrow should not have.
+        docs/stores/dynamodb.md has the same table in Terraform. Safe to run again: a
+        table that exists already, or is being made, is left as it is."""
         if self._inherited:
             self._own_client()
         strings = ("pool", "sk", "state_at")

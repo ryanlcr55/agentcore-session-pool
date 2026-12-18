@@ -1,7 +1,7 @@
 """Send the pool's numbers to CloudWatch or to OpenTelemetry.
 
 Both exporters send the numbers pool.metrics() returns, renamed to each system's
-conventions (the tables in README.md list every name). Counts such as reused and created
+conventions (docs/metrics.md lists every name). Counts such as reused and created
 are totals since the process started: CloudWatch is sent the change since its last line,
 OpenTelemetry the running total, which is what each expects. Left out:
 

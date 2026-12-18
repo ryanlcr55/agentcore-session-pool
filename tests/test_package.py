@@ -43,8 +43,9 @@ def test_importing_the_package_loads_no_optional_dependency() -> None:
 def test_the_dynamodb_extra_brings_boto3() -> None:
     requires = metadata.requires("agentcore-session-pool") or []
     dynamodb = [r.lower() for r in requires if "extra == 'dynamodb'" in r]
-    # 1.45: botocore's standard retry waits at most 25 ms for DynamoDB, which the README
-    # and DynamoDBStore.from_table promise (checked in botocore/retries/standard.py).
+    # 1.45: botocore's standard retry waits at most 25 ms for DynamoDB, which
+    # docs/stores/dynamodb.md and DynamoDBStore.from_table promise (checked in
+    # botocore/retries/standard.py).
     assert any(r.startswith("boto3>=1.45") for r in dynamodb), requires
 
 

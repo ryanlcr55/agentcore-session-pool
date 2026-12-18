@@ -11,7 +11,7 @@ Times are double precision: a Python float, digit for digit. The schedule of new
 and the keepers' lead go by the server's clock (clock_timestamp()) unless server_time is
 False; leases go by the callers' clocks, as the SessionStore contract has it.
 
-The tables are made by create_tables() or by the DDL in the README, never on the way:
+The tables are made by create_tables() or by the DDL in docs/stores/postgresql.md, never on the way:
 the store only reads and writes rows.
 
 psycopg sends nothing twice by itself. The store does, once, when a connection turns out
@@ -164,9 +164,9 @@ class PostgresStore:
         (statement_timeout, and lock_timeout a fifth of it), set in the connection's
         startup `options`. `options` is not among the startup parameters RDS Proxy's
         documentation lists for PostgreSQL, so the default (None) sends them unless the
-        host is an RDS Proxy endpoint; behind a proxy
-        set them on the role instead (README). Settings the URL gives win over the store's,
-        its `options` included.
+        host is an RDS Proxy endpoint; behind a proxy set them on the role instead
+        (docs/stores/postgresql.md). Settings the URL gives win over the store's, its
+        `options` included.
         A process forked from this one (gunicorn --preload) makes pools of its own on its
         first call."""
         from psycopg_pool import ConnectionPool
@@ -210,8 +210,8 @@ class PostgresStore:
         """Make the schema, tables and indexes if they are not there yet. For deploy time,
         not for every process at start: it needs CREATE on the database, which the
         processes that only borrow should not have. Safe to run any number of times, by
-        many processes at once. The README has the same DDL for those who run their own
-        migrations."""
+        many processes at once. docs/stores/postgresql.md has the same DDL for those who
+        run their own migrations."""
         self._own_pools()
         with self._lane.connection(self._timeout_s) as conn, conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self._schema,))

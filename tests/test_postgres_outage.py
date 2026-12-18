@@ -30,14 +30,17 @@ NOBODY_LISTENS = "postgresql://nobody@127.0.0.1:1/none"
 needs_package = unittest.skipUnless(psycopg, "psycopg and psycopg-pool are not installed")
 
 
-class TheReadme(unittest.TestCase):
-    def test_shows_the_tables_create_tables_makes(self):
+class TheDocs(unittest.TestCase):
+    def test_show_the_tables_create_tables_makes(self):
         from agentcore_session_pool.stores._postgres_sql import DDL
 
-        readme = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md"
+        page = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "docs",
+            "stores",
+            "postgresql.md",
         )
-        with open(readme, encoding="utf-8") as f:
+        with open(page, encoding="utf-8") as f:
             self.assertIn(DDL.format(s="agentcore_session_pool"), f.read())
 
 
