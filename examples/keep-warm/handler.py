@@ -66,13 +66,12 @@ def handler(event: object, context: object) -> dict[str, float]:
                 _keeper = None
                 getattr(keeper.pool.store, "close", lambda: None)()
         raise
-    return {**keeper.pool.snapshot(), "led": float(led)}
+    return {**keeper.pool.metrics(), "led": float(led)}
 
 
 def _build_pool(env: Any, redis_url: str) -> SessionPool:
     config = from_dict(json.loads(env["POOL_CONFIG"]))
-    rt = config.runtime
-    runtime = BotoRuntime(rt.arn, rt.region, rt.qualifier, config=AWS_CALLS)
+    runtime = BotoRuntime.from_config(config.runtime, config=AWS_CALLS)
     store = _store(redis_url, env["POOL_NAME"])
     # Lambda freezes the environment as soon as the handler returns, so nothing may be
     # left to a background thread: with 0, stops are made within the tick.
@@ -94,4 +93,4 @@ def _read_secret(arn: str) -> str:
 
 
 def _store(url: str, name: str) -> RedisStore:
-    return RedisStore.from_url(url, name)
+    return RedisStore.from_url(url, name=name)

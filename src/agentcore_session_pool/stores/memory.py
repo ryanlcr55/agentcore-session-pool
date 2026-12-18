@@ -11,19 +11,31 @@ from __future__ import annotations
 import math
 import threading
 from collections import deque
+from dataclasses import dataclass
 
 from .._fork import reset_in_forked_child
 from ..limits import Grant, Schedule
-from .base import (
-    FREE,
-    LEASED,
-    STOPPING,
-    Lease,
-    PoolState,
-    ReapResult,
-    ReleaseResult,
-    SessionRecord,
-)
+from .base import Lease, PoolState, ReapResult, ReleaseResult
+
+FREE = "FREE"
+LEASED = "LEASED"
+STOPPING = "STOPPING"
+
+
+@dataclass
+class SessionRecord:
+    """What a MemoryStore knows of one session."""
+
+    session_id: str
+    created_at: float  # when the current microVM was (re)created, as far as we know
+    last_used_at: float  # the runtime's idle timer restarts here, as far as we know
+    state: str = FREE
+    owner: str | None = None
+    token: int = 0
+    lease_expires_at: float = 0.0
+    doomed: bool = False  # flushed while lent out: retire on release
+    stop_tried_at: float = 0.0  # when someone last set out to stop it
+
 
 _Entry = tuple[int, str]  # (token of the lease that ended, session id)
 
@@ -56,7 +68,6 @@ class MemoryStore:
         self._token += 1
         r.state, r.owner, r.token = LEASED, owner, self._token
         r.lease_expires_at = now + ttl
-        r.uses += 1
         return Lease(r.session_id, r.token, owner, r.lease_expires_at, reused)
 
     def _holds(self, lease: Lease) -> SessionRecord | None:
@@ -254,7 +265,7 @@ class MemoryStore:
             if self._leader == holder:
                 self._leader, self._lead_ends = None, -math.inf
 
-    def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
+    def state(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         with self._lock:
             free = draining = leased = stopping = 0
             for sid, r in self._records.items():

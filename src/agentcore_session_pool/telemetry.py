@@ -1,6 +1,6 @@
 """Send the pool's numbers to CloudWatch or to OpenTelemetry.
 
-Both exporters send the numbers pool.snapshot() returns, renamed to each system's
+Both exporters send the numbers pool.metrics() returns, renamed to each system's
 conventions (the tables in README.md list every name). Counts such as reused and created
 are totals since the process started: CloudWatch is sent the change since its last line,
 OpenTelemetry the running total, which is what each expects. Left out:
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 
-# pool.snapshot()'s name for each count, and CloudWatch's.
+# pool.metrics()'s name for each count, and CloudWatch's.
 _COUNTS = {
     "reused": "Reused",
     "created": "Created",
@@ -51,10 +51,11 @@ _COUNTS = {
     "wait_s_total": "WaitTime",
     "exhausted": "Exhausted",
     "overflow": "Overflow",
-    "stale_releases": "StaleReleases",
-    "lease_expired": "LeaseExpired",
+    "stale_leases": "StaleLeases",
+    "leases_expired": "LeasesExpired",
     "idle_expired": "IdleExpired",
     "keepalive_pings": "KeepalivePings",
+    "ping_errors": "PingErrors",
     "prewarmed": "Prewarmed",
     "stopped": "Stopped",
     "stop_errors": "StopErrors",
@@ -125,7 +126,7 @@ class EmfReporter:
     invocation, or start() a thread that does it every minute and stop() it at shutdown.
 
     dimensions: at most 30 names with their values, on every metric. Left out, the runtime
-    is the only one. Every distinct set of values adds 28 metrics, each billed as a custom
+    is the only one. Every distinct set of values adds 30 metrics, each billed as a custom
     metric: never put a request or session id here.
     """
 
@@ -215,7 +216,10 @@ class EmfReporter:
             raise RuntimeError("this reporter is already running")
         self._stop = threading.Event()
         self._thread = threading.Thread(
-            target=self._run, args=(self._stop, every_s), name="session-pool-emf", daemon=True
+            target=self._run,
+            args=(self._stop, every_s),
+            name="agentcore-session-pool-emf",
+            daemon=True,
         )
         self._thread.start()
         atexit.register(self.stop)

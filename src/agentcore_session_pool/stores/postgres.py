@@ -18,7 +18,7 @@ psycopg sends nothing twice by itself. The store does, once, when a connection t
 to be broken (a server restarted, a connection a NAT has forgotten): the statement may have
 been applied. Every statement is safe to send again: sent again, it looks for what its
 first copy did, by the lease token or the random mark that copy left on the rows it
-changed, and answers with that rather than doing it twice (_postgres_sql). A call that
+changed, and answers with that rather than doing it twice (_postgres_sql). A call
 whose statement outlives its own deadline is not sent again: its connection is cut and
 it fails.
 
@@ -38,20 +38,19 @@ from collections.abc import Callable
 from typing import Any, cast
 
 from .._fork import reset_in_forked_child
-from ..limits import Grant
+from ..limits import Grant, first_seq, wait_for
 from . import _postgres_conn
+from ._pause import OutagePause
 from ._postgres_conn import SERVER_ENDED, Lane, _Broken, _Late, startup
 from ._postgres_sql import DDL, SCHEMA_VERSION, STATEMENTS
 from .base import Lease, PoolState, ReapResult, ReleaseResult, StoreBusy, StoreUnavailable
 
 _SCHEMA = "agentcore_session_pool"
-_monotonic = time.monotonic  # what "try again in a moment" is timed by
 _sleep = time.sleep
 
 _CONTENDED = 4  # tries of a statement that waits too long for a lock or deadlocks,
 _BACKOFF_S = 0.004  # waiting up to 4, 8, 16 ms between: 28 ms in all
 _SLACK_S = 0.2  # a statement's deadline: timeout_s and this, so the server's timeout acts first
-_ROUNDING_S = 1e-9  # as limits.Schedule
 _RETURNS = frozenset({"release", "stopped"})  # statements that give a place back
 _NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 
@@ -69,29 +68,30 @@ class PostgresStore:
 
     def __init__(
         self,
-        pool: Any,
-        name: str = "default",
+        connection_pool: Any,
         *,
-        returns_pool: Any = None,
+        name: str,
+        returns_connection_pool: Any = None,
         schema: str = _SCHEMA,
         server_time: bool = True,
-        retry_after_s: float = 1.0,
+        outage_pause_s: float = 1.0,
         timeout_s: float | None = None,
         prepared: bool = False,
     ) -> None:
-        """pool: a psycopg_pool.ConnectionPool whose connections are in autocommit mode,
+        """connection_pool: a psycopg_pool.ConnectionPool whose connections are in autocommit mode,
         used by this store alone (it tells "every connection in use" from "none can be
         made" by counting its own). Give its connections a statement_timeout and a
         lock_timeout; from_url() makes such a pool. In a process forked from the one that
         made it, make the pool and the store again: a store given its pool cannot.
-        returns_pool: a second pool for the calls that give a place back (release,
-        stopped), so that under load they never queue behind borrows for a connection.
+        returns_connection_pool: a second pool for the calls that give a place back
+        (release, stopped), so that under load they never queue behind borrows for a
+        connection.
         name: the pool of sessions. Processes with the same name on the same tables share
         its sessions, so use one name per runtime endpoint.
         schema: where the tables are (create_tables()).
         server_time: time new sessions and the keepers' lead by PostgreSQL's clock,
         which every caller shares, and not by each caller's own.
-        retry_after_s: after PostgreSQL could not be reached, fail every call at once for
+        outage_pause_s: after PostgreSQL could not be reached, fail every call at once for
         this long, then let one call try again while the rest still fail at once.
         timeout_s: how long a call waits for a free connection (None: the pool's timeout),
         and how long its statement may then run: one still unanswered timeout_s plus
@@ -110,15 +110,13 @@ class PostgresStore:
         self._schema = schema
         self._name = name
         self._server_time = server_time
-        self._retry_after_s = retry_after_s
         self._timeout_s = timeout_s
-        waits = getattr(pool, "timeout", 30.0) if timeout_s is None else timeout_s
+        waits = getattr(connection_pool, "timeout", 30.0) if timeout_s is None else timeout_s
         self._statement_s = waits + _SLACK_S  # a statement's own deadline
         self._call_s = waits + self._statement_s  # after it, no retry is started
         self._prepare: bool | None = None if prepared else False
-        self._try_again_at: float | None = None  # set while PostgreSQL is unreachable
-        self._unreachable_because = ""
-        self._set_pools(pool, returns_pool)
+        self._outage = OutagePause("postgres", outage_pause_s)
+        self._set_pools(connection_pool, returns_connection_pool)
         self._make_pools: Callable[[], tuple[Any, Any]] | None = None
         self._left_behind: list[Any] = []  # a forked child's copies of the parent's pools
         self._inherited = False  # pools copied from the parent process, not made here
@@ -142,18 +140,18 @@ class PostgresStore:
     def from_url(
         cls,
         url: str,
-        name: str = "default",
         *,
+        name: str,
         timeout_s: float = 0.5,
         max_connections: int = 20,
         schema: str = _SCHEMA,
         server_time: bool = True,
-        retry_after_s: float = 1.0,
+        outage_pause_s: float = 1.0,
         prepared: bool = False,
         server_timeouts: bool | None = None,
     ) -> PostgresStore:
         """A store with connection pools of its own, e.g.
-        from_url("postgresql://user@host:5432/app?sslmode=require", "my-agent").
+        from_url("postgresql://user@host:5432/app?sslmode=require", name="my-agent").
         timeout_s: how long a call waits for a connection, and then how long its
         statement may run (with _SLACK_S) before its connection is cut and it fails: about
         2 x timeout_s at worst. A statement whose connection turns out to be broken is
@@ -161,7 +159,7 @@ class PostgresStore:
         max_connections: open to PostgreSQL at once. A caller beyond it waits for one to
         come free, up to timeout_s. If none does, that call fails but the store does not
         count as unreachable: the process is busy, PostgreSQL is not down. A tenth as many
-        more, at least 2, are kept for returns (see returns_pool).
+        more, at least 2, are kept for returns (see returns_connection_pool).
         server_timeouts: also have the server cancel a statement after timeout_s
         (statement_timeout, and lock_timeout a fifth of it), set in the connection's
         startup `options`. `options` is not among the startup parameters RDS Proxy's
@@ -184,7 +182,7 @@ class PostgresStore:
                 timeout=timeout_s,
                 # A pool that cannot connect gives up after this, so the next caller makes
                 # it try at once rather than after a backoff grown long during an outage.
-                reconnect_timeout=max(2.0, retry_after_s * 2),
+                reconnect_timeout=max(2.0, outage_pause_s * 2),
                 name=f"agentcore-session-pool-{label}",
                 open=True,
             )
@@ -197,11 +195,11 @@ class PostgresStore:
         pool, returns_pool = make()
         store = cls(
             pool,
-            name,
-            returns_pool=returns_pool,
+            name=name,
+            returns_connection_pool=returns_pool,
             schema=schema,
             server_time=server_time,
-            retry_after_s=retry_after_s,
+            outage_pause_s=outage_pause_s,
             timeout_s=timeout_s,
             prepared=prepared,
         )
@@ -209,9 +207,11 @@ class PostgresStore:
         return store
 
     def create_tables(self) -> None:
-        """Make the schema, tables and indexes if they are not there yet (safe to run any
-        number of times, by many processes at once). Needs CREATE on the database; the
-        README has the same DDL for those who run their own migrations."""
+        """Make the schema, tables and indexes if they are not there yet. For deploy time,
+        not for every process at start: it needs CREATE on the database, which the
+        processes that only borrow should not have. Safe to run any number of times, by
+        many processes at once. The README has the same DDL for those who run their own
+        migrations."""
         self._own_pools()
         with self._lane.connection(self._timeout_s) as conn, conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (self._schema,))
@@ -259,13 +259,7 @@ class PostgresStore:
                 "and would share the parent's connections. Make the pool and the store "
                 "after the fork (or use from_url, which does)."
             )
-        try_again_at = self._try_again_at
-        if try_again_at is not None:  # unreachable when last tried
-            now = _monotonic()
-            if now < try_again_at:
-                raise StoreUnavailable(f"postgres, a moment ago: {self._unreachable_because}")
-            # This call finds out. Until it has its answer, the others still fail at once.
-            self._try_again_at = now + self._retry_after_s
+        self._outage.check()
 
     def _run(self, method: str, **params: Any) -> list[tuple[Any, ...]]:
         """The statement's rows. Every way it can fail leaves as StoreUnavailable, or
@@ -281,25 +275,21 @@ class PostgresStore:
         try:
             rows = self._execute(lane, self._sql[method], params, ends)
         except StoreBusy:  # an answer, of a kind: no pause
-            self._try_again_at = None
+            self._outage.answered()
             raise
         except StoreUnavailable as error:  # no connection could be made
-            self._pause(str(error))
+            self._outage.down(error)
             raise
         except (psycopg.Error, _Broken, _Late) as error:
             cause = error if isinstance(error, psycopg.Error) else error.__cause__
             gone = not isinstance(error, psycopg.Error) or _down(cause)
             if gone:
-                self._pause(str(error))
+                self._outage.down(error)
             else:  # it answered: nothing to wait out
-                self._try_again_at = None
+                self._outage.answered()
             raise StoreUnavailable(f"postgres: {error}") from cause
-        self._try_again_at = None
+        self._outage.answered()
         return rows
-
-    def _pause(self, because: str) -> None:
-        self._unreachable_because = because
-        self._try_again_at = _monotonic() + self._retry_after_s
 
     def _execute(
         self, lane: Lane, statement: str, params: dict[str, Any], ends: float
@@ -340,17 +330,12 @@ class PostgresStore:
     def acquire(
         self, owner: str, now: float, lease_ttl_s: float, idle_cutoff: float, age_cutoff: float
     ) -> Lease | None:
-        expires = now + lease_ttl_s
-        while True:  # each pass sets aside one session found too old, if it finds no other
-            token = secrets.randbits(63)
-            rows = self._run(
-                "acquire", owner=owner, token=token, ends=expires, idle=idle_cutoff, age=age_cutoff
-            )
-            if not rows:
-                return None  # nothing lendable
-            [(session, state)] = rows
-            if state == "L":
-                return Lease(session, token, owner, expires, True)
+        expires, token = now + lease_ttl_s, secrets.randbits(63)
+        rows = self._run(
+            "acquire", owner=owner, token=token, ends=expires, idle=idle_cutoff, age=age_cutoff
+        )
+        lent = [session for session, state in rows if state == "L"]
+        return Lease(lent[0], token, owner, expires, True) if lent else None
 
     def register(
         self, session_id: str, owner: str, now: float, lease_ttl_s: float, capacity: int
@@ -453,9 +438,6 @@ class PostgresStore:
         return grant
 
     def _grant(self, now: float, interval_s: float, tolerance_s: float, book: bool) -> Grant | None:
-        # A schedule's count starts at the time in microseconds, not at zero: one made
-        # again after its row was lost starts above every number the old one gave out, so
-        # a grant from before cannot pass for one of its own.
         rows = self._run(
             "grant",
             now=now,
@@ -463,21 +445,18 @@ class PostgresStore:
             interval=interval_s,
             tolerance=tolerance_s,
             book=book,
-            first_seq=time.time_ns() // 1000,
+            first_seq=first_seq(),
         )
         if not rows:
             return None
         [(slot, seq, clock)] = rows
-        wait = slot - tolerance_s - clock
-        return Grant(wait if wait > _ROUNDING_S else 0.0, slot, seq)
+        return Grant(wait_for(slot, clock, tolerance_s), slot, seq)
 
     def return_grant(self, grant: Grant) -> None:
         self._run("return_grant", slot=grant.slot, seq=grant.seq)
 
-    def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
-        [(free, draining, leased, stopping)] = self._run(
-            "snapshot", idle=idle_cutoff, age=age_cutoff
-        )
+    def state(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
+        [(free, draining, leased, stopping)] = self._run("state", idle=idle_cutoff, age=age_cutoff)
         return PoolState(free, draining, leased, stopping)
 
     def lead(self, holder: str, now: float, ttl_s: float) -> bool:

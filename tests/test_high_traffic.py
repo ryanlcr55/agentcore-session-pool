@@ -89,7 +89,7 @@ class HousekeepingWithoutKeeper(unittest.TestCase):
         clock.advance(121)  # the holder died: its lease ran out
         b = pool.try_acquire()
         self.assertEqual(rt.stopped, [a.session_id])
-        self.assertEqual(pool.stats.lease_expired, 1)
+        self.assertEqual(pool.stats.leases_expired, 1)
         self.assertNotEqual(b.session_id, a.session_id)
 
     def test_reclaimed_sessions_are_forgotten_by_a_later_borrow(self):
@@ -302,7 +302,7 @@ class StopsOwed(unittest.TestCase):
         broken = pool.try_acquire()
         pool.release(broken, healthy=False)
         self.assertEqual((pool.stats.stop_errors, pool.state().stopping), (1, 1))
-        self.assertEqual(pool.snapshot()["stopping"], 1)
+        self.assertEqual(pool.metrics()["stopping"], 1)
         self.assertIsNone(pool.try_acquire())  # still alive at the runtime
         clock.advance(STOP_RETRY_S - 1)
         pool.housekeep()
@@ -440,7 +440,7 @@ class ReadingAStoreThatIsDown(unittest.TestCase):
     class Down(MemoryStore):
         error: Exception = StoreUnavailable("redis is down")
 
-        def snapshot(self, idle_cutoff, age_cutoff):
+        def state(self, idle_cutoff, age_cutoff):
             raise self.error
 
     def test_state_is_none_and_the_outage_is_counted_and_logged(self):
@@ -456,7 +456,7 @@ class ReadingAStoreThatIsDown(unittest.TestCase):
         pool, _, _ = make(capacity=4, store=self.Down())
 
         with self.assertLogs(self.LOG, level="WARNING"):
-            snap = pool.snapshot()
+            snap = pool.metrics()
 
         self.assertEqual((snap["capacity"], snap["waiting"], snap["store_errors"]), (4, 0, 1))
         for gone in ("free", "draining", "leased", "stopping", "saturation"):
@@ -745,7 +745,7 @@ class NewSessionRateLimit(unittest.TestCase):
         time.sleep(0.02)  # the timing waiter wakes, finds no booking and sleeps on
         pool._book()  # booking 2, again 0.25 s away
         on_time = taken.wait(1.5)  # not at the waiters' 3 s limit
-        pool.notify(everyone=True)
+        pool._notify(everyone=True)
         for t in threads:
             t.join(5)
         self.assertTrue(on_time)
@@ -987,7 +987,7 @@ class StoreTroubleIsLoggedForWhatItIs(unittest.TestCase):
         self.assertIn("too busy", text)
         self.assertIn("redis is down", text)
         self.assertIn("given new sessions", text)
-        self.assertIn("max_connections", text)  # what to change for a busy store
+        self.assertIn("more connections", text)  # what to change for a busy store
 
 
 class NewSessionRateAcrossPools(unittest.TestCase):
@@ -1314,7 +1314,7 @@ class MemoryStoreStack(unittest.TestCase):
         store = MemoryStore()
         store.release(store.register("a" * 33, "x", 0, 60, 5), 1)
         self.assertIsNone(store.acquire("x", 3, 60, idle_cutoff=2, age_cutoff=-1e9))
-        self.assertEqual(store.snapshot(2, -1e9).draining, 1)
+        self.assertEqual(store.state(2, -1e9).draining, 1)
 
     def test_leased_or_reaped_sessions_leave_the_stack(self):
         store = MemoryStore()

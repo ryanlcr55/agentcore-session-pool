@@ -49,7 +49,7 @@ class Background:
             if self._alive >= self._threads:
                 return
             self._alive += 1
-            name = f"agentcore-session-pool-{self._alive}"
+            name = f"agentcore-session-pool-background-{self._alive}"
         try:
             threading.Thread(target=self._loop, name=name, daemon=True).start()
         except RuntimeError:  # no new threads, e.g. at interpreter shutdown: do the work here

@@ -33,7 +33,7 @@ class SameAsMemoryStore:
                     self.step = f"seed {seed}, step {step}"
                     self.now += self.rng.choice([0.25, 1, 3, 3, 10, 10, 45, 200, 700])
                     self.rng.choice(self.calls)()
-                    self.same(lambda s: s.snapshot(*self.cutoffs()))
+                    self.same(lambda s: s.state(*self.cutoffs()))
 
     @property
     def calls(self):

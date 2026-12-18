@@ -35,10 +35,10 @@ class NoSnapshot(MemoryStore):
         super().__init__()
         self.error, self.down = error or StoreUnavailable("redis is down"), False
 
-    def snapshot(self, idle_cutoff, age_cutoff):
+    def state(self, idle_cutoff, age_cutoff):
         if self.down:
             raise self.error
-        return super().snapshot(idle_cutoff, age_cutoff)
+        return super().state(idle_cutoff, age_cutoff)
 
 
 def pool_for(arn):
@@ -58,6 +58,17 @@ def borrow_and_return(pool, times=1):
 def metrics_of(doc):
     (directive,) = doc["_aws"]["CloudWatchMetrics"]
     return {m["Name"]: m.get("Unit") for m in directive["Metrics"]}
+
+
+class EveryCount(unittest.TestCase):
+    def test_every_counter_in_stats_is_exported(self):
+        from dataclasses import fields
+
+        from agentcore_session_pool import Stats
+
+        counters = {f.name for f in fields(Stats) if not f.name.startswith("_")}
+        counters -= {"wait_s_max"}  # left out on purpose: see the telemetry docstring
+        self.assertEqual(counters, set(telemetry._COUNTS))
 
 
 class EmfLine(unittest.TestCase):
@@ -80,7 +91,7 @@ class EmfLine(unittest.TestCase):
         self.assertEqual(directive["Namespace"], "AgentCoreSessionPool")
         names = [m["Name"] for m in directive["Metrics"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names), 29)  # at most 100, or CloudWatch extracts none
+        self.assertEqual(len(names), 30)  # at most 100, or CloudWatch extracts none
         for metric in directive["Metrics"]:
             self.assertIn(metric["Unit"], CLOUDWATCH_UNITS, metric)
             value = doc[metric["Name"]]
@@ -624,9 +635,9 @@ class OpenTelemetry(unittest.TestCase):
         class Counting(MemoryStore):
             reads = 0
 
-            def snapshot(self, idle_cutoff, age_cutoff):
+            def state(self, idle_cutoff, age_cutoff):
                 Counting.reads += 1
-                return super().snapshot(idle_cutoff, age_cutoff)
+                return super().state(idle_cutoff, age_cutoff)
 
         pool, _, _ = make(store=Counting())
         instrument_opentelemetry(pool, meter=self.meter)

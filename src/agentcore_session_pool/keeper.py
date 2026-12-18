@@ -23,12 +23,14 @@ import threading
 import uuid
 
 from ._fork import reset_in_forked_child
+from ._throttle import Throttled
 from .pool import SessionPool
 from .stores import StoreUnavailable
 
 _log = logging.getLogger(__name__)
 
 LEAD_TTL_S = 30.0
+PING_WARNING_EVERY_S = 30.0  # pings that keep failing are reported this often
 
 
 def _new_name() -> str:
@@ -37,7 +39,7 @@ def _new_name() -> str:
 
 class Keeper:
     def __init__(
-        self, pool: SessionPool, lead_ttl_s: float = LEAD_TTL_S, name: str | None = None
+        self, pool: SessionPool, *, lead_ttl_s: float = LEAD_TTL_S, name: str | None = None
     ) -> None:
         """lead_ttl_s: how long a lead lasts without a word from its keeper, which
         renews it every tick and before every new session within one. Make it longer
@@ -66,6 +68,7 @@ class Keeper:
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
+        self._ping_warning = Throttled(PING_WARNING_EVERY_S, self.pool._elapsed)
 
     def tick(self) -> bool:
         """One round of housekeeping and keeping warm, if this keeper leads or can take
@@ -78,8 +81,8 @@ class Keeper:
         now = pool.clock()
         min_free = pool.config.keep_warm.min_free
         if min_free > 0:
-            self._keep_warm(min_free, now, *pool.cutoffs(now))
-            pool.notify(everyone=True)
+            self._keep_warm(min_free, now, *pool._cutoffs(now))
+            pool._notify(everyone=True)
         return True
 
     @property
@@ -127,31 +130,42 @@ class Keeper:
         # here is pinged even if the lead is lost meanwhile: given back unpinged, it
         # would count as just used, and be lent as warm after the runtime let it go.
         for lease in store.lease_due(pool.owner, now, ttl, idle_cut, age_cut, due_cut, min_free):
-            healthy = True
-            try:
-                recreated = pool.runtime.ping(lease.session_id)
+            recreated = self._ping(lease.session_id)
+            if recreated is not None:
                 stats.inc("keepalive_pings")
-            except Exception:
-                healthy = False
-            else:
-                if recreated:  # reclaimed already: the ping just started a new microVM
-                    self._restart_age(lease.session_id)
-            pool.release(lease, healthy)
+            if recreated:  # reclaimed already: the ping just started a new microVM
+                self._restart_age(lease.session_id)
+            pool.release(lease, healthy=recreated is not None)
 
-        deficit = min_free - store.snapshot(idle_cut, age_cut).free
+        deficit = min_free - store.state(idle_cut, age_cut).free
         for _ in range(max(0, deficit)):
             if not self._still_leading():  # two keepers would both fill the deficit
                 break
             fresh = pool._new_session(now)
             if fresh is None:  # at capacity, or the new-session rate limit says wait
                 break
-            healthy = True
-            try:
-                pool.runtime.ping(fresh.session_id)
+            healthy = self._ping(fresh.session_id) is not None
+            if healthy:
                 stats.inc("prewarmed")
-            except Exception:
-                healthy = False
-            pool.release(fresh, healthy)  # a return the store misses is sent again later
+            pool.release(fresh, healthy=healthy)  # a return the store misses is sent again later
+
+    def _ping(self, session_id: str) -> bool | None:
+        """Whether the ping landed on a new microVM; None if it failed, which is counted
+        and logged once in a while: a ping that never works (a missing permission, an
+        agent that cannot answer it) would otherwise only show as sessions stopped."""
+        try:
+            return self.pool.runtime.ping(session_id)
+        except Exception as error:
+            self.pool.stats.inc("ping_errors")
+            failed = self._ping_warning.due()
+            if failed:
+                _log.warning(
+                    "session pool keeper could not ping %d session(s); latest error: %r. "
+                    "Each is stopped rather than lent",
+                    failed,
+                    error,
+                )
+            return None
 
     def run(self, stop: threading.Event, tick_s: float = 5.0) -> None:
         """Tick every tick_s until stop is set, then hand the lead over."""
@@ -179,7 +193,10 @@ class Keeper:
                 raise RuntimeError("this keeper is already running")
             self._stop_event = stop = threading.Event()
             self._thread = threading.Thread(
-                target=self.run, args=(stop, tick_s), name="session-pool-keeper", daemon=True
+                target=self.run,
+                args=(stop, tick_s),
+                name="agentcore-session-pool-keeper",
+                daemon=True,
             )
             self._thread.start()
         atexit.register(self.stop)

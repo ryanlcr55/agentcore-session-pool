@@ -4,7 +4,7 @@
 runtime:
   arn: arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/my-agent
   qualifier: DEFAULT
-  region: us-west-2
+  region: us-west-2          # optional: left out, BotoRuntime.from_config takes the ARN's
 
 pool:
   capacity: 100            # most sessions this pool will hold at once. Keep it below the

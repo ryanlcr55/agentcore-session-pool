@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest import mock
 
+import agentcore_session_pool.stores._pause as pause_module
 from agentcore_session_pool import Lease, StoreBusy, StoreUnavailable
 from agentcore_session_pool.limits import Grant
 from support import REAL_TIME, Clock, make
@@ -112,11 +113,11 @@ class Outage(unittest.TestCase):
 
     def store(self, error=None, *errors, **options):
         pool = DeadPool(error, *errors)
-        return PostgresStore(pool, "t", **options), pool
+        return PostgresStore(pool, name="t", **options), pool
 
     def clock(self):
         clock = Clock(0.0)
-        self.enterContext(mock.patch.object(postgres_store, "_monotonic", clock))
+        self.enterContext(mock.patch.object(pause_module, "_monotonic", clock))
         return clock
 
     def every_call(self, store):
@@ -136,7 +137,7 @@ class Outage(unittest.TestCase):
             lambda: store.take_grant(0, 1.0, 0.0),
             lambda: store.book_grant(0, 1.0, 0.0),
             lambda: store.return_grant(Grant(0.0, 1.0, seq=1)),
-            lambda: store.snapshot(ANY, ANY),
+            lambda: store.state(ANY, ANY),
             lambda: store.lead("k", 0, 30.0),
             lambda: store.resign("k"),
         ]
@@ -150,7 +151,7 @@ class Outage(unittest.TestCase):
             psycopg.errors.LockNotAvailable("could not obtain lock"),
         ]
         for error in errors:
-            store, _ = self.store(error, retry_after_s=0)
+            store, _ = self.store(error, outage_pause_s=0)
             for call in self.every_call(store):
                 with self.subTest(error=type(error).__name__), self.assertRaises(StoreUnavailable):
                     call()
@@ -165,10 +166,10 @@ class Outage(unittest.TestCase):
             psycopg.OperationalError("connection is lost"),
         ]:
             with self.subTest(error=type(error).__name__):
-                store, pool = self.store(error, retry_after_s=60)
+                store, pool = self.store(error, outage_pause_s=60)
                 for _ in range(3):
                     with self.assertRaises(StoreUnavailable) as caught:
-                        store.snapshot(ANY, ANY)
+                        store.state(ANY, ANY)
                     self.assertNotIsInstance(caught.exception, StoreBusy)
                 self.assertEqual(pool.calls, 1)
 
@@ -179,10 +180,10 @@ class Outage(unittest.TestCase):
             psycopg.errors.ReadOnlySqlTransaction("cannot execute UPDATE in a read-only txn"),
         ]:
             with self.subTest(error=type(error).__name__):
-                store, pool = self.store(error, retry_after_s=60)
+                store, pool = self.store(error, outage_pause_s=60)
                 for _ in range(2):
                     with self.assertRaises(StoreUnavailable) as caught:
-                        store.snapshot(ANY, ANY)
+                        store.state(ANY, ANY)
                     self.assertNotIsInstance(caught.exception, StoreBusy)
                 self.assertEqual(pool.calls, 2)
 
@@ -193,7 +194,7 @@ class Outage(unittest.TestCase):
             psycopg.errors.SerializationFailure("could not serialize access"),
         ]:
             with self.subTest(error=type(error).__name__):
-                store, pool = self.store(error, retry_after_s=60)
+                store, pool = self.store(error, outage_pause_s=60)
                 with self.assertRaises(StoreBusy):
                     store.flush(0)
                 self.assertEqual(pool.calls, postgres_store._CONTENDED)
@@ -215,7 +216,7 @@ class Outage(unittest.TestCase):
         store, pool = self.store(None, broken())
         self.assertEqual(store.flush(0), [])
         self.assertEqual(pool.calls, 2)
-        self.assertIsNone(store._try_again_at)
+        self.assertIsNone(store._outage.try_again_at)
 
     def test_a_connection_the_server_ended_is_sent_again_on_a_new_one(self):
         # A restart ends every connection with AdminShutdown: measured, sending again on a
@@ -227,11 +228,11 @@ class Outage(unittest.TestCase):
         self.assertEqual(pool.calls, 2)
 
     def test_a_connection_broken_twice_is_unreachable(self):
-        store, pool = self.store(broken(), retry_after_s=60)
+        store, pool = self.store(broken(), outage_pause_s=60)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertEqual(pool.calls, 2)
 
     def test_idle_connections_are_replaced_once_however_many_find_them_broken(self):
@@ -247,43 +248,43 @@ class Outage(unittest.TestCase):
         self.assertEqual(pool.drained, 1)  # no more broken ones
 
     def test_every_connection_in_use_is_busy_not_down(self):
-        store, pool = self.store(retry_after_s=60)
+        store, pool = self.store(outage_pause_s=60)
         pool.no_connection = psycopg_pool.PoolTimeout("couldn't get a connection")
         store._lane.out = pool.max_size  # the store's own callers hold them all
         for _ in range(3):
             with self.assertRaises(StoreBusy):
-                store.snapshot(ANY, ANY)
-        self.assertIsNone(store._try_again_at)
+                store.state(ANY, ANY)
+        self.assertIsNone(store._outage.try_again_at)
 
     def test_no_connection_while_some_are_free_means_none_can_be_made(self):
-        store, pool = self.store(retry_after_s=60)
+        store, pool = self.store(outage_pause_s=60)
         pool.no_connection = psycopg_pool.PoolTimeout("couldn't get a connection")
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertNotIsInstance(caught.exception, StoreBusy)
-        self.assertIsNotNone(store._try_again_at)
+        self.assertIsNotNone(store._outage.try_again_at)
 
     def test_failed_connection_attempts_mean_down_even_with_every_connection_out(self):
-        store, pool = self.store(retry_after_s=60)
+        store, pool = self.store(outage_pause_s=60)
         pool.no_connection = psycopg_pool.PoolTimeout("couldn't get a connection")
         store._lane.out, pool.connection_errors = pool.max_size, 3
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertNotIsInstance(caught.exception, StoreBusy)
 
     def test_it_tries_again_after_a_moment(self):
         clock = self.clock()
-        store, pool = self.store(broken(), retry_after_s=5)
+        store, pool = self.store(broken(), outage_pause_s=5)
         for clock.t, tried in [(0, 2), (4.9, 2), (5, 4), (9.9, 4), (10, 6)]:
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertEqual(pool.calls, tried, clock.t)
 
     def test_while_one_caller_finds_out_the_others_do_not_wait(self):
         clock = self.clock()
-        store, pool = self.store(psycopg.errors.AdminShutdown("shutdown"), retry_after_s=5)
+        store, pool = self.store(psycopg.errors.AdminShutdown("shutdown"), outage_pause_s=5)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         clock.t = 6
         pool.hold.clear()
         pool.trying.clear()
@@ -292,7 +293,7 @@ class Outage(unittest.TestCase):
         self.assertTrue(pool.trying.wait(5))
         for _ in range(5):
             with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
         pool.hold.set()
         probe.join(5)
         self.assertEqual(pool.calls, 2)
@@ -306,9 +307,9 @@ class Outage(unittest.TestCase):
         ]:
             with self.subTest(answer=type(answer).__name__):
                 clock = self.clock()
-                store, pool = self.store(broken(), retry_after_s=5)
+                store, pool = self.store(broken(), outage_pause_s=5)
                 with self.assertRaises(StoreUnavailable):
-                    store.snapshot(ANY, ANY)
+                    store.state(ANY, ANY)
                 clock.t = 6
                 pool.error = answer
                 with self.assertRaises(StoreUnavailable):
@@ -326,17 +327,17 @@ class Outage(unittest.TestCase):
         error = psycopg.errors.InsufficientPrivilege("permission denied for schema")
         store, _ = self.store(error)
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertIs(caught.exception.__cause__, error)
         self.assertIn("permission denied", str(caught.exception))
 
     def test_a_bug_in_the_caller_still_raises(self):
         store, _ = self.store(TypeError("not a database error"))
         with self.assertRaises(TypeError):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
 
     def test_a_pool_whose_postgres_is_gone_still_serves(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, timeout_s=0.2)
+        store = PostgresStore.from_url(NOBODY_LISTENS, name="default", timeout_s=0.2)
         self.addCleanup(store.close)
         pool, _, runtime = make(clock=REAL_TIME, store=store)
         started = time.monotonic()
@@ -349,19 +350,23 @@ class Outage(unittest.TestCase):
         self.assertGreater(pool.stats.store_errors, 0)
 
     def test_a_forked_process_makes_pools_of_its_own(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, timeout_s=0.05, retry_after_s=0)
+        store = PostgresStore.from_url(
+            NOBODY_LISTENS, name="default", timeout_s=0.05, outage_pause_s=0
+        )
         self.addCleanup(store.close)
         parents = store._lane.pool
         store._reset_after_fork()  # as a fork does in the child
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertIsNot(store._lane.pool, parents)
         self.assertIn(parents, store._left_behind)  # never closed: the parent's sessions
         self.addCleanup(parents.close)
         self.addCleanup(store._returns_lane.pool.close)
 
     def test_from_url_gives_up_quickly(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, timeout_s=0.3, max_connections=7)
+        store = PostgresStore.from_url(
+            NOBODY_LISTENS, name="default", timeout_s=0.3, max_connections=7
+        )
         self.addCleanup(store.close)
         pool = store._lane.pool
         self.assertEqual((pool.timeout, pool.max_size), (0.3, 7))

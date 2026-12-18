@@ -19,11 +19,31 @@ from __future__ import annotations
 
 import math
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
-_ROUNDING_S = 1e-9  # the schedule is a sum of floats: 19 * 0.05 is not exactly 0.95
+ROUNDING_S = 1e-9  # the schedule is a sum of floats: 19 * 0.05 is not exactly 0.95
+
+
+def wait_for(slot: float, now: float, tolerance: float) -> float:
+    """How long from now until a slot may be used: 0.0 if it may be used now."""
+    wait = slot - tolerance - now
+    return wait if wait > ROUNDING_S else 0.0
+
+
+def upcoming(next_slot: float, now: float, tolerance: float) -> tuple[float, float]:
+    """(the slot the next grant gets, how long it waits), given the schedule's next slot."""
+    slot = max(next_slot, now)
+    return slot, wait_for(slot, now, tolerance)
+
+
+def first_seq() -> int:
+    """Where a store's count of schedule changes starts: the time in microseconds, not
+    zero. One made again after the store lost its data then starts above every number
+    the old one gave out, so a grant from before cannot pass for one of its own."""
+    return time.time_ns() // 1000
 
 
 @dataclass(frozen=True)
@@ -55,12 +75,12 @@ class Schedule:
     def take(self, now: float, interval: float, tolerance: float) -> Grant | None:
         """The next slot if it may be used now, up to `tolerance` ahead of its time;
         otherwise None, and nothing changes."""
-        slot, wait = self._upcoming(now, tolerance)
+        slot, wait = upcoming(self._next, now, tolerance)
         return None if wait else self._hand_out(slot, wait, interval)
 
     def book(self, now: float, interval: float, tolerance: float) -> Grant:
         """The next slot whenever it is: the grant's wait says how long from now."""
-        slot, wait = self._upcoming(now, tolerance)
+        slot, wait = upcoming(self._next, now, tolerance)
         return self._hand_out(slot, wait, interval)
 
     def give_back(self, grant: Grant) -> None:
@@ -69,11 +89,6 @@ class Schedule:
         if self._seq and grant.seq == self._seq:  # a new schedule has nothing to return
             self._next = grant.slot
             self._seq += 1  # returned: its number is spent
-
-    def _upcoming(self, now: float, tolerance: float) -> tuple[float, float]:
-        slot = max(self._next, now)
-        wait = slot - tolerance - now
-        return slot, wait if wait > _ROUNDING_S else 0.0
 
     def _hand_out(self, slot: float, wait: float, interval: float) -> Grant:
         self._next = slot + interval

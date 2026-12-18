@@ -213,6 +213,21 @@ class Pings(unittest.TestCase):
                 self.assertEqual(runtime.stopped[0], first)
                 self.assertEqual(pool.state().leased, 0)
 
+    def test_failed_pings_are_counted_and_logged_once_in_a_while(self):
+        runtime = self.Unwell()
+        pool, clock, _ = make(capacity=6, runtime=runtime, keep_warm={"min_free": 1})
+        keeper = Keeper(pool)
+        with self.assertLogs("agentcore_session_pool.keeper", "WARNING") as logs:
+            for _ in range(3):
+                keeper.tick()  # each starts a session whose ping fails
+            clock.advance(30)
+            keeper.tick()
+        self.assertEqual(pool.stats.ping_errors, 4)
+        self.assertEqual(len(logs.output), 2)  # the first, and one 30 s later for the rest
+        self.assertIn("could not ping 1 session(s)", logs.output[0])
+        self.assertIn("could not ping 3 session(s)", logs.output[1])
+        self.assertIn("no answer", logs.output[1])
+
     def test_stop_says_when_a_tick_is_still_going(self):
         class Slow(FakeRuntime):
             def ping(self, session_id):

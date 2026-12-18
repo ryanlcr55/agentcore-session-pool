@@ -1,3 +1,5 @@
+"""The pool's counters: pool.stats, and pool.metrics() with the store's counts."""
+
 from __future__ import annotations
 
 import threading
@@ -6,6 +8,9 @@ from dataclasses import dataclass, field, fields
 
 @dataclass
 class Stats:
+    """Totals since the process started (or was forked). Every int and float field is
+    also a metric name: see telemetry."""
+
     reused: int = 0  # borrowed an existing session
     created: int = 0  # no free session: started a new one (cold by design)
     warm_hits: int = 0  # reused and reported warm
@@ -18,10 +23,11 @@ class Stats:
     wait_s_max: float = 0.0
     exhausted: int = 0  # waited the full timeout and still got nothing
     overflow: int = 0  # unmanaged sessions handed out (overflow or store fallback)
-    stale_releases: int = 0  # release / renew by a holder whose lease was already taken back
-    lease_expired: int = 0
+    stale_leases: int = 0  # release / renew by a holder whose lease was already taken back
+    leases_expired: int = 0  # holders that kept a session past its lease: it is stopped
     idle_expired: int = 0  # sessions that left the pool by idling out (natural scale-down)
     keepalive_pings: int = 0
+    ping_errors: int = 0  # keeper pings that failed: those sessions are stopped, not lent
     prewarmed: int = 0  # sessions the keeper started to honour min_free (this costs money)
     stopped: int = 0
     stop_errors: int = 0  # failed attempts; a pooled session is tried again

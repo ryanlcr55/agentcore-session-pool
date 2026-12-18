@@ -26,6 +26,7 @@ import unittest
 import uuid
 from unittest import mock
 
+import agentcore_session_pool.stores._pause as pause_module
 from agentcore_session_pool import Lease, PoolState, StoreBusy, StoreUnavailable
 from same_as_memory import SameAsMemoryStore
 from store_contract import StoreContract
@@ -66,7 +67,7 @@ class OnRedis:
 
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
-        store = RedisStore.from_url(URL, name, prefix=self.prefix, **options)
+        store = RedisStore.from_url(URL, name=name, prefix=self.prefix, **options)
         self.stores.append(store)
         return store
 
@@ -109,7 +110,7 @@ class RedisClusterContract(StoreContract, unittest.TestCase):
 
     def new_store(self, **options):
         options = {"server_time": False, **options}
-        return RedisStore(self.client, uuid.uuid4().hex[:8], prefix=self.prefix, **options)
+        return RedisStore(self.client, name=uuid.uuid4().hex[:8], prefix=self.prefix, **options)
 
     def forget(self):
         for key in self.client.scan_iter(match=f"{self.prefix}:*"):
@@ -141,7 +142,7 @@ class Connections(OnRedis, unittest.TestCase):
         def call():
             try:
                 for _ in range(20):
-                    store.snapshot(ANY, ANY)
+                    store.state(ANY, ANY)
             except Exception as error:
                 errors.append(error)
 
@@ -156,11 +157,11 @@ class Connections(OnRedis, unittest.TestCase):
         # This process is busy, Redis is not down: the next caller must not be turned away.
         store = self.new_store(max_connections=1, timeout_s=0.05)
         connections = store._client.connection_pool
-        held = connections.get_connection()
+        held = take_connection(connections)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         connections.release(held)
-        store.snapshot(ANY, ANY)  # at once, not after retry_after_s
+        store.state(ANY, ANY)  # at once, not after retry_after_s
 
     def test_a_return_does_not_queue_behind_borrows(self):
         # A return is what frees a session: with every connection taken by callers who
@@ -168,10 +169,10 @@ class Connections(OnRedis, unittest.TestCase):
         store = self.new_store(max_connections=2, timeout_s=0.05)
         lease = store.register("s-1", "me", 1000.0, 60.0, 10)
         connections = store._client.connection_pool
-        held = [connections.get_connection(), connections.get_connection()]
+        held = [take_connection(connections), take_connection(connections)]
         self.addCleanup(lambda: [connections.release(c) for c in held])
         with self.assertRaises(StoreBusy):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertEqual(store.release(lease, 1001.0), "freed")
         store.stopped("s-2")  # also gives a place back
 
@@ -185,17 +186,17 @@ class Connections(OnRedis, unittest.TestCase):
         self.assertTrue(all(c._sock is None for c in opened))
 
     def test_a_store_given_its_own_client_returns_on_it(self):
-        store = RedisStore(self.client, uuid.uuid4().hex[:8], prefix=self.prefix)
+        store = RedisStore(self.client, name=uuid.uuid4().hex[:8], prefix=self.prefix)
         lease = store.register("s-1", "me", 1000.0, 60.0, 10)
         self.assertEqual(store.release(lease, 1001.0), "freed")
 
     def test_redis_down_still_turns_callers_away_for_a_moment(self):
-        store = RedisStore.from_url("redis://127.0.0.1:1/0", "nobody", timeout_s=0.05)
+        store = RedisStore.from_url("redis://127.0.0.1:1/0", name="nobody", timeout_s=0.05)
         self.addCleanup(store.close)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
 
 
 @needs_server
@@ -224,7 +225,7 @@ class Times(OnRedis, unittest.TestCase):
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T)
         self.assertIsNone(store.acquire("b", self.T + 1, TTL, self.T, ANY))  # used at the cutoff
         just_before = math.nextafter(self.T, 0)
-        self.assertEqual(store.snapshot(just_before, ANY).free, 1)
+        self.assertEqual(store.state(just_before, ANY).free, 1)
         self.assertIsNotNone(store.acquire("b", self.T + 1, TTL, just_before, ANY))
 
     def test_a_session_idles_out_at_its_time_and_not_before(self):
@@ -286,7 +287,7 @@ class SentTwice(OnRedis, unittest.TestCase):
         first = store.register("s1", "a", 5.0, TTL, 4)
         again = store.register("s1", "a", 5.0, TTL, 4)  # not "the pool is full"
         self.assertEqual(again, first)
-        self.assertEqual(store.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(store.state(ANY, ANY).leased, 1)
         self.assertEqual(store.release(again, 6.0), "freed")
 
     def test_a_late_copy_does_not_get_someone_elses_lease(self):
@@ -309,13 +310,13 @@ class OnePoolPerName(OnRedis, unittest.TestCase):
         lease = there.acquire("b", 2, TTL, ANY, ANY)
         self.assertEqual(lease.session_id, "s1")
         self.assertIsNone(here.acquire("a", 3, TTL, ANY, ANY))
-        self.assertEqual(here.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(here.state(ANY, ANY).leased, 1)
 
     def test_pools_with_different_names_do_not_mix(self):
         one, other = self.new_store("one"), self.new_store("other")
         one.release(one.register("s1", "a", 0, TTL, 1), 1)
         self.assertIsNone(other.acquire("b", 2, TTL, ANY, ANY))
-        self.assertEqual(other.snapshot(ANY, ANY).total, 0)
+        self.assertEqual(other.state(ANY, ANY).total, 0)
         self.assertIsNotNone(other.register("s2", "b", 2, TTL, 1))  # its own capacity
         self.assertIsNotNone(one.take_grant(0, 60.0, 0.0))
         self.assertIsNotNone(other.take_grant(0, 60.0, 0.0))  # and its own schedule
@@ -337,7 +338,7 @@ class OnePoolPerName(OnRedis, unittest.TestCase):
     def test_a_client_that_decodes_replies_works_too(self):
         client = redis.Redis.from_url(URL, decode_responses=True)
         self.addCleanup(client.close)
-        store = RedisStore(client, "agent", prefix=self.prefix)
+        store = RedisStore(client, name="agent", prefix=self.prefix)
         lease = store.register("s1", "a", 0.5, TTL, 4)
         self.assertEqual((lease.session_id, lease.expires_at), ("s1", 0.5 + TTL))
         self.assertEqual(store.release(lease, 1), "freed")
@@ -355,6 +356,14 @@ class OnePoolPerName(OnRedis, unittest.TestCase):
         self.assertNotEqual(new.seq, old.seq)  # the count did not start over
         store.return_grant(old)
         self.assertIsNone(store.take_grant(0, 60.0, 0.0))  # the new grant's slot is still taken
+
+
+def take_connection(connections):
+    """A connection out of a redis-py pool: redis 5 wants a command name, later ones none."""
+    try:
+        return connections.get_connection()
+    except TypeError:  # redis < 5.3
+        return connections.get_connection("PING")
 
 
 class DeadClient:
@@ -398,7 +407,7 @@ class Outage(unittest.TestCase):
     instead of making each caller wait for its own timeout."""
 
     def test_every_call_fails_as_store_unavailable(self):
-        store = RedisStore.from_url(NOBODY_LISTENS, timeout_s=0.2, retry_after_s=0)
+        store = RedisStore.from_url(NOBODY_LISTENS, name="default", timeout_s=0.2, outage_pause_s=0)
         self.addCleanup(store.close)
         lease = Lease("s1", 1, "a", TTL, True)
         calls = [
@@ -416,7 +425,7 @@ class Outage(unittest.TestCase):
             lambda: store.take_grant(0, 1.0, 0.0),
             lambda: store.book_grant(0, 1.0, 0.0),
             lambda: store.return_grant(store_grant()),
-            lambda: store.snapshot(ANY, ANY),
+            lambda: store.state(ANY, ANY),
         ]
         for call in calls:
             with self.assertRaises(StoreUnavailable):
@@ -424,25 +433,25 @@ class Outage(unittest.TestCase):
 
     def test_after_a_failure_the_next_calls_fail_without_trying(self):
         client = DeadClient(redis.exceptions.ConnectionError("connection refused"))
-        store = RedisStore(client, retry_after_s=60)
+        store = RedisStore(client, name="default", outage_pause_s=60)
         for _ in range(3):
             with self.assertRaises(StoreUnavailable) as caught:
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertIn("connection refused", str(caught.exception))  # still says why
         self.assertEqual(client.calls, 1)
 
     def test_a_timeout_counts_as_unreachable_too(self):
         client = DeadClient(redis.exceptions.TimeoutError("timed out"))
-        store = RedisStore(client, retry_after_s=60)
+        store = RedisStore(client, name="default", outage_pause_s=60)
         for _ in range(2):
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
         self.assertEqual(client.calls, 1)
 
     def clock(self):
         """Put the clock the store waits by in the test's hands: set .t to move it."""
         clock = Clock(0.0)
-        patcher = mock.patch.object(redis_store, "_monotonic", clock)
+        patcher = mock.patch.object(pause_module, "_monotonic", clock)
         patcher.start()
         self.addCleanup(patcher.stop)
         return clock
@@ -450,10 +459,10 @@ class Outage(unittest.TestCase):
     def test_it_tries_again_after_a_moment(self):
         clock = self.clock()
         client = DeadClient(redis.exceptions.ConnectionError("connection refused"))
-        store = RedisStore(client, retry_after_s=5)
+        store = RedisStore(client, name="default", outage_pause_s=5)
         for clock.t, tried in [(0, 1), (4.9, 1), (5, 2), (9.9, 2), (10, 3)]:
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertEqual(client.calls, tried, clock.t)
 
     def test_while_one_caller_finds_out_the_others_do_not_wait(self):
@@ -461,9 +470,9 @@ class Outage(unittest.TestCase):
         # of its own before the first of them had its answer.
         clock = self.clock()
         client = SlowDeadClient(redis.exceptions.TimeoutError("timed out"))
-        store = RedisStore(client, retry_after_s=5)
+        store = RedisStore(client, name="default", outage_pause_s=5)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         clock.t = 6  # the pause is over: the next caller tries again
         client.hold.clear()
         probe = threading.Thread(target=self.assertRaises, args=(StoreUnavailable, store.flush, 0))
@@ -471,7 +480,7 @@ class Outage(unittest.TestCase):
         self.assertTrue(client.trying.wait(5))  # it is waiting for Redis now
         for _ in range(5):
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)  # would hang here if it went to Redis too
+                store.state(ANY, ANY)  # would hang here if it went to Redis too
         client.hold.set()
         probe.join(5)
         self.assertEqual(client.calls, 2)  # the first failure, and the one caller who tried
@@ -479,48 +488,65 @@ class Outage(unittest.TestCase):
     def test_once_redis_answers_everyone_goes_through_again(self):
         clock = self.clock()
         client = DeadClient(redis.exceptions.ConnectionError("connection refused"))
-        store = RedisStore(client, retry_after_s=5)
+        store = RedisStore(client, name="default", outage_pause_s=5)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         client.error = None
         clock.t = 6
         self.assertEqual([store.flush(0) for _ in range(3)], [[]] * 3)
         self.assertEqual(client.calls, 4)
 
+    def test_a_probe_that_finds_every_connection_busy_ends_the_pause(self):
+        # Waiting for one of this process's own connections is an answer of a kind:
+        # Redis was not found down, so the calls after it go through again.
+        clock = self.clock()
+        client = DeadClient(redis.exceptions.ConnectionError("connection refused"))
+        store = RedisStore(client, name="default", outage_pause_s=5)
+        with self.assertRaises(StoreUnavailable):
+            store.flush(0)
+        clock.t = 6
+        client.error = redis_store._AllConnectionsBusy("no free connection to redis")
+        with self.assertRaises(StoreBusy):
+            store.flush(0)
+        client.error = None
+        clock.t = 6.1  # within the pause the probe would have started
+        self.assertEqual(store.flush(0), [])
+        self.assertEqual(client.calls, 3)
+
     def test_a_cluster_that_cannot_be_reached_fails_the_same_way(self):
         # redis-py raises this one outside its RedisError family.
         error = redis.exceptions.RedisClusterException("Redis Cluster cannot be connected")
         client = DeadClient(error)
-        store = RedisStore(client, retry_after_s=60)
+        store = RedisStore(client, name="default", outage_pause_s=60)
         for _ in range(2):
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
         self.assertEqual(client.calls, 1)
 
     def test_an_error_reply_does_not_stop_the_next_call(self):
         # The server answered, so it is there: nothing to wait out.
         client = DeadClient(redis.exceptions.ResponseError("READONLY"))
-        store = RedisStore(client, retry_after_s=60)
+        store = RedisStore(client, name="default", outage_pause_s=60)
         for _ in range(2):
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
         self.assertEqual(client.calls, 2)
 
     def test_a_name_that_would_break_the_hash_tag_is_refused(self):
         client = DeadClient(None)
         for bad in [{"name": "a{b"}, {"name": "a}b"}, {"prefix": "p{q}"}]:
             with self.assertRaises(ValueError):
-                RedisStore(client, **bad)
+                RedisStore(client, **{"name": "default", **bad})
 
     def test_the_cause_is_kept(self):
         error = redis.exceptions.ConnectionError("connection refused")
         with self.assertRaises(StoreUnavailable) as caught:
-            RedisStore(DeadClient(error)).snapshot(ANY, ANY)
+            RedisStore(DeadClient(error), name="default").state(ANY, ANY)
         self.assertIs(caught.exception.__cause__, error)
         self.assertIn("connection refused", str(caught.exception))
 
     def test_a_pool_whose_redis_is_gone_still_serves(self):
-        store = RedisStore.from_url(NOBODY_LISTENS, timeout_s=0.2)
+        store = RedisStore.from_url(NOBODY_LISTENS, name="default", timeout_s=0.2)
         self.addCleanup(store.close)
         pool, _, runtime = make(clock=REAL_TIME, store=store)
         started = time.monotonic()
@@ -560,7 +586,7 @@ class AfterAnOutage(OnRedis, unittest.TestCase):
         # Review round 7: Redis stalled for a second, and the nine sessions returned in
         # that second sat unlendable for the whole lease and were then stopped.
         client = Unplugged(redis.Redis.from_url(URL))
-        store = RedisStore(client, "p", prefix=self.prefix, retry_after_s=0.05)
+        store = RedisStore(client, name="p", prefix=self.prefix, outage_pause_s=0.05)
         self.stores.append(store)
         pool, _, runtime = make(capacity=10, clock=REAL_TIME, store=store)
         leases = [pool.acquire() for _ in range(9)]
@@ -622,7 +648,7 @@ class ManyProcesses(OnRedis, unittest.TestCase):
         results = self.together("keep", "agent", 1.5, 5)
         self.assertEqual(sum(r["prewarmed"] for r in results), 5, results)
         self.assertTrue(all(r["stopped"] for r in results), results)
-        self.assertEqual(self.new_store("agent").snapshot(ANY, ANY).free, 5)
+        self.assertEqual(self.new_store("agent").state(ANY, ANY).free, 5)
         # The last one to lead handed the lead over when it stopped.
         meta = f"{self.prefix}:{{agent}}:meta"
         self.assertEqual(self.client.hmget(meta, "leader", "lead_ends"), [None, None])
@@ -634,7 +660,7 @@ class ManyProcesses(OnRedis, unittest.TestCase):
         results = self.together("borrow", "agent", 300)
         self.assertEqual([(r["shared"], r["stale"]) for r in results], [(0, 0)] * 4)
         self.assertTrue(all(r["borrowed"] > 0 for r in results), results)  # each got a turn
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (3, 0, 0))
 
     def test_processes_keep_one_rate_of_new_sessions_between_them(self):
@@ -659,7 +685,7 @@ class ManyProcesses(OnRedis, unittest.TestCase):
             pool.housekeep()
             time.sleep(0.05)
         self.assertEqual(runtime.stopped, [dead["session"]])
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (1, 0, 0))  # slot is free
         late = Lease(dead["session"], dead["token"], "gone", 0.0, False)
         self.assertEqual(store.release(late, time.time()), "stale")

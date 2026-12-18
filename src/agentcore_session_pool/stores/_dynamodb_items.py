@@ -10,10 +10,10 @@ from typing import Any
 
 from .base import Lease
 
-FREE, AGED, LEASED, STOPPING = "F", "A", "L", "S"
-_SESSION = "s#"
+STATE_FREE, STATE_AGED, STATE_LEASED, STATE_STOPPING = "F", "A", "L", "S"
+SESSION = "s#"
 
-_NAMES = {
+NAMES = {
     "#p": "pool",
     "#sk": "sk",
     "#sa": "state_at",
@@ -28,7 +28,7 @@ _NAMES = {
     "#ld": "leader",
     "#le": "lead_ends",
 }
-_BUSY = frozenset(
+BUSY_CODES = frozenset(
     {
         "ProvisionedThroughputExceededException",
         "ThrottlingException",
@@ -37,61 +37,61 @@ _BUSY = frozenset(
         "TransactionInProgressException",
     }
 )
-_BUSY_REASONS = frozenset({"ThrottlingError", "ProvisionedThroughputExceeded"})
-_SERVER_DOWN = frozenset({"InternalServerError", "ServiceUnavailable"})
+BUSY_REASONS = frozenset({"ThrottlingError", "ProvisionedThroughputExceeded"})
+SERVER_DOWN = frozenset({"InternalServerError", "ServiceUnavailable"})
 
 
-def _key(t: float) -> str:
+def time_key(t: float) -> str:
     """16 hex digits whose text order is the order of the floats; -0.0 is 0.0."""
     (bits,) = struct.unpack(">Q", struct.pack(">d", t + 0.0))
     bits = bits ^ 0xFFFF_FFFF_FFFF_FFFF if bits >> 63 else bits | 1 << 63
     return f"{bits:016x}"
 
 
-def _unkey(text: str) -> float:
+def key_time(text: str) -> float:
     bits = int(text, 16)
     bits = bits ^ 1 << 63 if bits >> 63 else bits ^ 0xFFFF_FFFF_FFFF_FFFF
     (t,) = struct.unpack(">d", struct.pack(">Q", bits))
     return float(t)
 
 
-def _after(t: float) -> float:
+def just_after(t: float) -> float:
     return math.nextafter(t, math.inf)
 
 
-def _s(text: str) -> dict[str, str]:
+def string(text: str) -> dict[str, str]:
     return {"S": text}
 
 
-def _n(value: float | int) -> dict[str, str]:
+def number(value: float | int) -> dict[str, str]:
     return {"N": repr(float(value)) if isinstance(value, float) else str(value)}
 
 
-def _code(error: BaseException) -> str:
+def error_code(error: BaseException) -> str:
     response = getattr(error, "response", None)
     return str(response.get("Error", {}).get("Code", "")) if isinstance(response, dict) else ""
 
 
-def _status(error: BaseException) -> int:
+def http_status(error: BaseException) -> int:
     response = getattr(error, "response", None)
     if not isinstance(response, dict):
         return 0
     return int(response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0))
 
 
-def _holds(raw: dict[str, Any], lease: Lease) -> bool:
+def holds(raw: dict[str, Any], lease: Lease) -> bool:
     """Whether an item as read is still lent on that lease."""
-    return raw["state_at"]["S"].startswith(LEASED) and int(raw["tok"]["N"]) == lease.token
+    return raw["state_at"]["S"].startswith(STATE_LEASED) and int(raw["tok"]["N"]) == lease.token
 
 
-def _names(*expressions: str) -> dict[str, str]:
+def attribute_names(*expressions: str) -> dict[str, str]:
     """The attribute names these expressions use: DynamoDB refuses any others."""
     used = set(re.findall(r"#\w+", " ".join(expressions)))
-    return {alias: name for alias, name in _NAMES.items() if alias in used}
+    return {alias: name for alias, name in NAMES.items() if alias in used}
 
 
 @dataclass(frozen=True)
-class _Item:
+class Item:
     """A session as one read found it."""
 
     session_id: str
@@ -101,9 +101,9 @@ class _Item:
     token: str
 
     @classmethod
-    def of(cls, raw: dict[str, Any]) -> _Item:
+    def of(cls, raw: dict[str, Any]) -> Item:
         return cls(
-            raw["sk"]["S"][len(_SESSION) :],
+            raw["sk"]["S"][len(SESSION) :],
             raw["state_at"]["S"],
             raw["created"]["N"],
             raw["used"]["N"],

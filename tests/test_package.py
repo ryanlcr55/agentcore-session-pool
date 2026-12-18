@@ -54,3 +54,18 @@ def test_the_postgres_extra_leaves_libpq_to_the_application() -> None:
     requires = metadata.requires("agentcore-session-pool") or []
     postgres = [r.lower().split(";")[0].strip() for r in requires if "extra == 'postgres'" in r]
     assert sorted(postgres) == ["psycopg-pool>=3.3", "psycopg>=3.2"], requires
+
+
+def test_every_error_derives_from_one_base() -> None:
+    errors = (pkg.ConfigError, pkg.PoolExhausted, pkg.StoreUnavailable, pkg.StoreBusy)
+    assert all(issubclass(error, pkg.SessionPoolError) for error in errors)
+    assert issubclass(pkg.ConfigError, ValueError)
+    assert issubclass(pkg.StoreBusy, pkg.StoreUnavailable)
+
+
+def test_a_store_of_your_own_finds_its_types_in_stores() -> None:
+    from agentcore_session_pool import stores
+
+    wanted = {"Grant", "Lease", "PoolState", "ReapResult", "ReleaseResult", "SessionStore"}
+    assert wanted <= set(stores.__all__)
+    assert not {"SessionRecord", "FREE", "LEASED", "STOPPING"} & set(stores.__all__)

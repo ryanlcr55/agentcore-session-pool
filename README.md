@@ -64,7 +64,7 @@ from agentcore_session_pool import BotoRuntime, SessionPool, load_config
 from botocore.config import Config
 
 cfg = load_config("config.yaml")
-pool = SessionPool(cfg, BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier))
+pool = SessionPool(cfg, BotoRuntime.from_config(cfg.runtime))
 
 client = boto3.client(
     "bedrock-agentcore",
@@ -86,13 +86,11 @@ def ask(prompt: str) -> dict:
         return body
 ```
 
-`BotoRuntime` 只負責池自己要做的事：讀取 runtime 的逾時設定、保溫用的 ping、停止 session；呼叫 agent 用你自己的 client。它的連線設定預設沿用 boto3（連線與讀取逾時各 60 秒），要調整就傳入 `config`：
+`BotoRuntime` 只負責池自己要做的事：讀取 runtime 的逾時設定、保溫用的 ping、停止 session；呼叫 agent 用你自己的 client。`BotoRuntime.from_config(cfg.runtime)` 讀設定檔的 `runtime` 區段；也可以直接 `BotoRuntime(arn, region=..., qualifier=...)`，`region` 沒給時用 ARN 裡的 region，要用特定的 profile 或憑證就傳入 `session=`（boto3 Session）。它的連線設定預設沿用 boto3（連線與讀取逾時各 60 秒），要調整就傳入 `config`：
 
 ```python
-runtime = BotoRuntime(
-    cfg.runtime.arn,
-    cfg.runtime.region,
-    cfg.runtime.qualifier,
+runtime = BotoRuntime.from_config(
+    cfg.runtime,
     config=Config(connect_timeout=5, read_timeout=30, retries={"mode": "standard"}),
 )
 ```
@@ -117,7 +115,7 @@ async def ask(prompt: str) -> dict:
 - 每個 `pool.session()` 只能同時用在一個區塊；重複進入會拋 `RuntimeError`。
 - 做法：每個 async 呼叫在自己的執行緒上執行池的同步操作，和同步呼叫端一樣，一個在等的呼叫佔一個執行緒。不用 event loop 的預設 executor，因為那是應用程式自己的，執行緒不多，等待中的呼叫會把它佔滿。
 - **同時在等的呼叫有上限。** process 能開的執行緒有限（macOS 約 4,000 條，Lambda 約 1,000 條，容器可能更少）：開不了執行緒時，借用會拋 `RuntimeError`，什麼都不會借走；歸還則改在 event loop 上直接做，不會掉。實測 6,000 個呼叫同時搶 20 個 session，1,885 個拿到 `RuntimeError`，池沒有漏掉任何 session。用 `pool.max_waiters` 限制同時等待的數量，超過的立刻得到 `PoolExhausted`。
-- **用 Redis 時**，同一個 process 裡在等的呼叫輪流問 Redis：同一時間只有一個在問，其他的在本機等，有 session 還回來時一個叫一個馬上去借。所以等待的呼叫再多，對 Redis 的請求也幾乎不變（沒輪到的呼叫每 2.5–5 秒才自己再確認一次）。`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`；等不到時，那次借用照池的規則繼續等（和池滿一樣），不會改開新 session，也不會把 Redis 當成斷線。另外保留 `max_connections` 的十分之一（至少 2 條）專給歸還用：歸還才會空出 session，不能排在借用後面（實測 Redis 變慢、只有 4 條連線時，成功借到的次數因此多了 1.8 倍）。自己建立 client 時，可以用 `RedisStore(client, returns_client=...)` 做同樣的事。實測 2,000 個呼叫搶 20 個 session：4.5 秒內全部借到，沒有冷啟動、沒有逾時（改之前要 33 秒，有 825 次冷啟動）。
+- **用 Redis 時**，同一個 process 裡在等的呼叫輪流問 Redis：同一時間只有一個在問，其他的在本機等，有 session 還回來時一個叫一個馬上去借。所以等待的呼叫再多，對 Redis 的請求也幾乎不變（沒輪到的呼叫每 2.5–5 秒才自己再確認一次）。`RedisStore.from_url` 最多開 `max_connections` 條連線（預設 100），超過的呼叫排隊等連線，最多等 `timeout_s`；等不到時，那次借用照池的規則繼續等（和池滿一樣），不會改開新 session，也不會把 Redis 當成斷線。另外保留 `max_connections` 的十分之一（至少 2 條）專給歸還用：歸還才會空出 session，不能排在借用後面（實測 Redis 變慢、只有 4 條連線時，成功借到的次數因此多了 1.8 倍）。自己建立 client 時，可以用 `RedisStore(client, name=..., returns_client=...)` 做同樣的事。實測 2,000 個呼叫搶 20 個 session：4.5 秒內全部借到，沒有冷啟動、沒有逾時（改之前要 33 秒，有 825 次冷啟動）。
 
 不需要另外啟動背景工作：逾時租約的收回、已被 AWS 回收的 session 的清理，都由借出時順便處理。`StopRuntimeSession` 在池自己的背景執行緒裡執行，不會拖慢歸還（在 Lambda 裡的情況見「在 AWS Lambda 裡呼叫」）。
 
@@ -131,7 +129,7 @@ pool.on_saturated(lambda state: alert(state))
 pool.flush()
 
 # 指標：reuse_rate、false_warm、saturation、rate_limited 等
-pool.snapshot()
+pool.metrics()
 
 # 現在各狀態有幾個 session（free、leased、stopping…）；store 連不上時是 None
 pool.state()
@@ -213,16 +211,16 @@ import os
 
 from agentcore_session_pool import RedisStore
 
-runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+runtime = BotoRuntime.from_config(cfg.runtime)
 store = RedisStore.from_url(os.environ["POOL_REDIS_URL"], name="my-agent")
 pool = SessionPool(cfg, runtime, store=store)
 ```
 
 - **同一個 Redis 上 `name` 相同的 process 共用一個池。** `capacity` 與 `max_new_sessions_per_s` 變成所有 process 加起來的上限。一個 runtime endpoint 用一個 `name`。
 - **不會重複借出。** 每個操作是一段 Lua script，Redis 會一次執行完，兩個 process 不會借到同一個 session。持有者當掉時，其他任何一個 process 都會在租約到期後收回並停掉那個 session。
-- **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。Redis 有回應、只是連線都在用時不算連不上：借用照池的規則等待（自己寫 store 時，這種情況拋 `StoreBusy`）。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`retry_after_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
+- **Redis 連不上時服務照常。** 借出改為直接開新的 session（會冷啟動），不拋錯。Redis 有回應、只是連線都在用時不算連不上：借用照池的規則等待（自己寫 store 時，這種情況拋 `StoreBusy`）。`from_url` 建立的連線每次最多等 0.5 秒（`timeout_s`），失敗會立刻重送一次，所以第一個遇到的請求最多等 1 秒；之後的 1 秒內（`outage_pause_s`）其他請求不再嘗試、立刻改開新 session，時間到了也只讓一個請求去試。自己建立 client 再傳入 `RedisStore(client, name=...)` 時，逾時與重試要自己設：`redis.Redis(host=...)` 的預設會重試 10 次，實測連不上時要 3.8 秒才放棄。
 - **斷線期間歸還的 session 不會丟。** 歸還送不到 Redis 時，池會記住，等 Redis 恢復後（下一次借出或下一次整理時）補送，session 照常重複使用。實測 Redis 卡住 1.1 秒、期間歸還 9 個 session：恢復後 9 個都回到池裡，沒有任何一個被停掉。
-- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。Redis 太忙（連線都在用）另外寫一行，計入 `pool.stats.store_busy`，不算進 `store_errors`：借用這時是等待、不是冷啟動，依 `store_errors` 設的警報只在 store 真的出問題時才響。`pool.state()` 這時回傳 `None`，`pool.snapshot()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
+- **store 出錯會寫 log。** 池每 30 秒最多寫一行 WARNING（logger 名稱 `agentcore_session_pool`），帶著次數與最近一次的錯誤訊息；`pool.stats.store_errors` 是累計次數。連不上以外的錯誤也一樣處理（權限不足、連到唯讀的 replica、key 名稱被別的資料佔用）：服務不中斷，但每個請求都會冷啟動，要靠這行 log 或這個數字發現。Redis 太忙（連線都在用）另外寫一行，計入 `pool.stats.store_busy`，不算進 `store_errors`：借用這時是等待、不是冷啟動，依 `store_errors` 設的警報只在 store 真的出問題時才響。`pool.state()` 這時回傳 `None`，`pool.metrics()` 少了從 store 讀的五個值（free、draining、leased、stopping、saturation），兩者都不拋錯，也一樣計入 `store_errors`。
 - **時鐘。** 新 session 的速率限制以 Redis 的時鐘計算，不受各台機器時鐘差異影響。租約到期用的是各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`（有 NTP 即可）。
 - **保溫。** 每個 process 都可以啟動 `Keeper`，同一時間只有一個在做事，負責權記在 Redis，用 Redis 的時鐘計時。serverless 用上面「保溫」的 Terraform 範例。
 - **Redis 的設定。** 這些 key 沒有設定過期時間，`maxmemory-policy` 要用 `noeviction` 或 `volatile-*`；`allkeys-*` 可能只淘汰其中幾個 key，留下借不出去也清不掉的 session。
@@ -241,12 +239,12 @@ pip install "agentcore-session-pool[aws,dynamodb]"   # boto3 1.45 以上
 ```python
 from agentcore_session_pool import DynamoDBStore
 
-runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+runtime = BotoRuntime.from_config(cfg.runtime)
 store = DynamoDBStore.from_table("agentcore-session-pool", name="my-agent", region="ap-northeast-1")
 pool = SessionPool(cfg, runtime, store=store)
 ```
 
-表要先建好。測試或試用可以用 `DynamoDBStore.create_table(boto3.client("dynamodb"), "agentcore-session-pool")`（按請求計費，建好才返回）；正式環境用 Terraform：
+表要先建好。測試或試用可以在部署時呼叫一次 `store.create_tables()`（按請求計費，建好才返回；表已經存在時什麼都不做；需要 `dynamodb:CreateTable` 權限，只借還的 process 不該有）；正式環境用 Terraform：
 
 ```hcl
 resource "aws_dynamodb_table" "session_pool" {
@@ -283,7 +281,7 @@ resource "aws_dynamodb_table" "session_pool" {
 - **時鐘。** DynamoDB 的條件式讀不到伺服器時間，所以速率限制、租約與 Keeper 的負責權都用各台機器自己的時鐘（Redis 版的速率限制與負責權用 Redis 的時鐘）。機器之間的時鐘差 d 秒，同一瞬間會多放行 d × `max_new_sessions_per_s` 個新 session（每秒 20 個時，差 50 毫秒多 1 個），負責權換手也會提早或延後 d 秒。在 AWS 上用 Amazon Time Sync Service，時鐘差通常在 1 毫秒左右。**每台機器都要校時**：時鐘快了 d 秒的機器會把排程寫到 d 秒之後，其他機器在這 d 秒內開不了新 session（最多 60 秒；排程比自己的時鐘超前 60 秒以上時，視為那台機器的時鐘有問題，從現在重新排）。Redis 版用 Redis 的時鐘，沒有這個問題。
 - **吞吐量。** 一個池的所有資料都在同一個 partition key 底下（LSI 的強一致讀取需要這樣），而一個 partition key 每秒最多 1,000 個寫入單位、3,000 個讀取單位；有 LSI 的表也不會為了流量把它拆開（[DynamoDB 文件](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/bp-partition-key-design.html)、[AWS Database Blog](https://aws.amazon.com/blogs/database/part-3-scaling-dynamodb-how-partitions-hot-keys-and-split-for-heat-impact-performance/)）。在 DynamoDB Local 用 `ReturnConsumedCapacity` 量到的用量：借出 = 1 次查詢（1 讀取單位）+ 1 次更新（3 寫入單位：表 1 個，LSI 的排序鍵改變要刪一筆、加一筆共 2 個）；歸還 = 3 寫入單位。所以一次借還是 6 寫入單位，每個池名稱每秒最多約 1,000 ÷ 6 ≈ 160 次借還（`renew` 每次再加 3）。新開一個 session 另外要 1 次排程（1 讀取 + 1 寫入）與 1 次 transaction（6 寫入）；停掉一個 session 是 9 寫入：先改成「停止中」（3 寫入，和歸還一樣是排序鍵改變），確認停掉時再 1 次 transaction（6 寫入）。這些受每秒 25 個新 session 的上限約束，佔得不多。超過每秒約 160 次借還的流量用 Redis，或把流量分給多個 `name`（各自的 `capacity` 加起來仍要低於帳號名額）。
 - **費用。** 以 US East (N. Virginia) 的按請求計費（每百萬寫入單位 US$0.625、每百萬讀取單位 US$0.125，[DynamoDB 定價頁](https://aws.amazon.com/dynamodb/pricing/) 2026-12-17 查閱）計算，一次借還 6 寫入 + 1 讀取 ≈ US$0.0000039，一百萬個請求約 US$3.9。另外每個 process 在有借出時每 5 秒最多整理一次，每次至少 7 次查詢（每次查詢最少算 1 個讀取單位），一直有流量的 process 一個月約 360 萬讀取單位、約 US$0.45；等待 session 的請求輪詢時，每次也是 1 個讀取單位。東京區域的單價沒有查證。
-- **DynamoDB 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。`from_table` 建立的 client 連線與每次回應最多等 0.5 秒（`timeout_s`），失敗會再送一次（botocore 1.45 起最多再等 25 毫秒，所以 `[dynamodb]` 要求 boto3 1.45 以上），之後的 1 秒內（`retry_after_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連不上（連線錯誤、逾時、5xx）才會暫停；DynamoDB 有回應的錯誤（`AccessDeniedException`、表不存在、`ValidationException`）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。被限流（`ProvisionedThroughputExceededException`、`ThrottlingException`、`RequestLimitExceeded`、transaction 一直互相衝突）算 store 太忙（`StoreBusy`），借用照池的規則等待，計入 `store_busy`。
+- **DynamoDB 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。`from_table` 建立的 client 連線與每次回應最多等 0.5 秒（`timeout_s`），失敗會再送一次（botocore 1.45 起最多再等 25 毫秒，所以 `[dynamodb]` 要求 boto3 1.45 以上），之後的 1 秒內（`outage_pause_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連不上（連線錯誤、逾時、5xx）才會暫停；DynamoDB 有回應的錯誤（`AccessDeniedException`、表不存在、`ValidationException`）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。被限流（`ProvisionedThroughputExceededException`、`ThrottlingException`、`RequestLimitExceeded`、transaction 一直互相衝突）算 store 太忙（`StoreBusy`），借用照池的規則等待，計入 `store_busy`。
 - **transaction 衝突。** 計數項目每次新增、確認停掉、閒置逾時忘掉 session 時都會寫到。真的 DynamoDB 遇到同時寫同一個項目的 transaction 會直接取消其中一個（`TransactionConflict`），不會排隊（DynamoDB Local 會排隊，所以本機測不出來）。被取消時隨機退避後重試，最多 8 次、總共最多約 0.25 秒，還是衝突才算 `StoreBusy`；整理時某一個 session 一直衝突，就留給下一次整理，其他的照做。**真的 DynamoDB 上衝突有多常發生還沒有量過。**自己建立 client 再傳入 `DynamoDBStore(client, table, name=...)` 時，逾時與重試要自己設：boto3 的預設是連線與讀取各等 60 秒。
 - **連線數。** `from_table` 的 `max_connections`（預設 100）是保留重複使用的 HTTP 連線數。botocore 不會讓呼叫排隊等連線，超過時另開一條、用完關掉，所以不需要 Redis 版那種給歸還專用的連線。
 - **重送。** botocore 沒收到回應會重送。新增 session 的 transaction 帶 `ClientRequestToken`，重送拿回原本那張租約；確認停掉、閒置逾時忘掉的重送，第二次會因為項目已經不在而不再扣計數；借出的重送會多借一個 session，它在租約到期後被收回、停掉（和 Redis 版相同的取捨）。
@@ -306,7 +304,7 @@ import os
 
 from agentcore_session_pool import PostgresStore
 
-runtime = BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier)
+runtime = BotoRuntime.from_config(cfg.runtime)
 store = PostgresStore.from_url(os.environ["POOL_DATABASE_URL"], name="my-agent")
 pool = SessionPool(cfg, runtime, store=store)
 ```
@@ -360,14 +358,14 @@ INSERT INTO agentcore_session_pool.schema_version (version) VALUES (1) ON CONFLI
 - **權限。** 執行時只需要：schema 的 `USAGE`；`sessions` 與 `pools` 的 `SELECT`、`INSERT`、`UPDATE`、`DELETE`；`schema_version` 的 `SELECT`（已用只有這些權限的角色實測）。`create_tables()` 另外需要建立 schema 與表的權限，可以交給管理資料庫的人先執行上面的 DDL。
 - **連線。** `from_url` 開兩個 psycopg 連線池：借用用的最多 `max_connections` 條（預設 20），歸還（`release`、`stopped`）另外最多 `max(2, max_connections // 10)` 條，和 Redis 版一樣，負載高時歸還不會排在借用後面。連線都在用時，呼叫最多等 `timeout_s`（預設 0.5 秒）；等不到算 store 太忙（`StoreBusy`），借用照池的規則等待，不開新 session。連線池從 1 條開始、一次多開一條，同時湧入的請求等它長大時也算太忙；只有連線嘗試失敗、或池裡一條連線都沒有時才算連不上（實測 300 個請求同時湧入、每次連線 50 毫秒：300 個都借到，沒有一次算成連不上；修正前有 24 次）。每個 process 最多開 `max_connections` 加上歸還用的連線，乘上 process 數要低於資料庫的 `max_connections`（用 RDS Proxy 時是 proxy 的上限）。
 - **時鐘。** 速率限制與 `Keeper` 的負責權用 PostgreSQL 的時鐘（`clock_timestamp()`），不受各台機器時鐘差異影響；租約到期用各台機器自己的時鐘，機器之間的時鐘差要遠小於 `lease_ttl_s`。資料庫不允許的話，`server_time=False` 改用各台機器的時鐘。時間存成 `double precision`，和 Python 的 float 完全相同，不會因為四捨五入提早或延後。
-- **PostgreSQL 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。連不上（連線錯誤、伺服器關閉或重新啟動、`statement_timeout` 逾時、資源不足）時，之後的 1 秒內（`retry_after_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連線在執行中斷掉時（伺服器重新啟動、閒置的連線被 NAT 遺忘），換一條新的連線重送一次；伺服器關閉或重新啟動（`AdminShutdown` 等）時，同時換掉池裡其他的連線，只是一條連線斷掉則不動其他連線。PostgreSQL 有回應的錯誤（權限不足、表不存在、唯讀的 replica）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。等鎖逾時、deadlock、serialization failure 會隨機退避後重試，最多 4 次、總共最多約 28 毫秒，還是不行才算 `StoreBusy`。實測（本機）：PostgreSQL 重新啟動（`docker restart`，約 0.3 秒）時，約 1.5 秒內的借出是新開的 session（5 次都是），之後恢復重複使用，期間歸還的 session 都回到池裡。
+- **PostgreSQL 連不上時服務照常**，和 Redis 一樣：借出改為直接開新的 session（會冷啟動），歸還記下來等恢復後補送。連不上（連線錯誤、伺服器關閉或重新啟動、`statement_timeout` 逾時、資源不足）時，之後的 1 秒內（`outage_pause_s`）其他請求不再嘗試，時間到了只讓一個請求去試。連線在執行中斷掉時（伺服器重新啟動、閒置的連線被 NAT 遺忘），換一條新的連線重送一次；伺服器關閉或重新啟動（`AdminShutdown` 等）時，同時換掉池裡其他的連線，只是一條連線斷掉則不動其他連線。PostgreSQL 有回應的錯誤（權限不足、表不存在、唯讀的 replica）不暫停，一樣改開新 session、寫 WARNING、計入 `store_errors`。等鎖逾時、deadlock、serialization failure 會隨機退避後重試，最多 4 次、總共最多約 28 毫秒，還是不行才算 `StoreBusy`。實測（本機）：PostgreSQL 重新啟動（`docker restart`，約 0.3 秒）時，約 1.5 秒內的借出是新開的 session（5 次都是），之後恢復重複使用，期間歸還的 session 都回到池裡。
 - **資料庫卡住時，每個呼叫最多約 `timeout_s` 的兩倍（再加 0.2 秒）。** `statement_timeout` 是伺服器自己計時的：伺服器整個凍結（VM 暫停、儲存卡住），或中間的 RDS Proxy 在 failover 時把查詢留著等（最多 `ConnectionBorrowTimeout`，預設 2 分鐘；它會不會轉送取消請求，文件沒有寫），它都管不到；TCP 也還有回應，`tcp_user_timeout` 不會觸發。所以 store 自己計時：等連線最多 `timeout_s`（等不到算太忙），拿到連線之後，指令另外有 `timeout_s` 加 0.2 秒；到時還沒有回應，就由一個監看執行緒關閉那條連線的 socket（`shutdown` 一個在指令開始時複製的檔案描述子，原本的留給 psycopg 自己關），呼叫立刻失敗、算連不上，那條連線關掉、由連線池換掉。只有用完自己整段時間的指令才算連不上，等連線花掉的時間不算（實測 4 條連線、12 個執行緒、每個指令 0.1–0.4 秒：沒有一次算成連不上、沒有借出後被丟下的租約；修正前 28 次）。這種呼叫不重送：可能已經執行過。連線斷掉後的重送也要呼叫還有時間才做，所以重送最多再多一段指令的時間。實測（本機，`docker pause`，30 個執行緒借還）：最慢的呼叫 0.73 秒（修正前 8.07 秒）。複製檔案描述子每次約 0.5 微秒（一次借還約 0.5 毫秒）。自己傳入連線池時，`timeout_s` 沒給就用連線池的 `timeout`（psycopg_pool 預設 30 秒），建議明確給。
 - **網路不通、沒有回應時。** `statement_timeout` 是伺服器端的設定，封包整個不見時管不到。`from_url` 在連線上設了 `tcp_user_timeout`（`timeout_s` 的兩倍，至少 1 秒）與 TCP keepalive：在 Linux 上（包括 Lambda），送出的資料這麼久沒有收到確認，連線就算斷掉。macOS 不支援 `tcp_user_timeout`，這種情況要等 TCP 自己放棄。**這種情況沒有實測過。**
 - **重送。** psycopg 自己不會重送。store 只在連線斷掉時重送一次，指令可能已經執行過，所以每個指令重送都不會做第二次，而是找出第一次做了什麼、照樣回答：
   - 借出（`acquire`）、新增（`register`）、保溫的借出（`lease_due`）：比對 Python 產生的租約 token，拿回第一次借到的那個 session，不會多借。
   - 歸還、收回逾時租約、flush、取出要停的 session（`pop_draining`）、到期要重試停止的（`stops_due`）：第一次改過的列會留下這次呼叫的隨機標記（存在 `token` 欄，那一列不是借出中時沒有其他用途），重送找到標記就回答同樣的結果（例如歸還回答 `freed`／`retired`，不會變成 `stale`）。
   - 速率限制的名額（`take_grant`、`book_grant`）：池的那一列記下最後一次發名額的標記（`grant_mark`），重送拿回同一個名額，不會多用一個。
-  - 續約、確認停掉、`return_grant`、`mark_recreated`、`lead`／`resign`、`snapshot` 本身執行兩次結果相同。
+  - 續約、確認停掉、`return_grant`、`mark_recreated`、`lead`／`resign`、`state` 本身執行兩次結果相同。
   - 例外：閒置逾時被刪掉的 session 重送後不會再列出來（列已經不在），池只少記 `idle_expired`／`stops_abandoned` 的次數，沒有其他影響。兩次之間別的 process 先拿了名額時，名額重送會再拿一個（第一個浪費掉，少開一個新 session）。第一次的指令在伺服器上還沒做完時（連線斷了、後端還在跑），重送看不到它，可能多借一個：它在租約到期後被收回、停掉。
   - 這些都有測試：每個指令執行後讓回應遺失，看重送的回答與資料。
 - **RDS Proxy 與 PgBouncer。** 從 Lambda 連 RDS 時用 RDS Proxy。store 不用 `SET` 改連線狀態（RDS Proxy 遇到 `SET` 會把連線釘住，[RDS Proxy 文件](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-pinning.html)），也不用 sequence、advisory lock、暫存表。逾時設定平常放在連線建立時的 `options` 參數裡，但 [RDS Proxy 的文件](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/rds-proxy-connecting.html) 列出的 PostgreSQL 啟動參數是 `user`、`database`、`application_name`、`client_encoding`、`DateStyle`、`TimeZone`、`extra_float_digits`、`search_path`，`options` 不在其中（送了會怎樣，文件沒有寫）。所以 `from_url(..., server_timeouts=None)`（預設）遇到 RDS Proxy 的端點（`*.proxy-*.rds.amazonaws.com`）就不送 `options`；用自訂網域名稱連 proxy 時要自己給 `server_timeouts=False`。這時伺服器端的逾時改設在資料庫角色上：
@@ -399,7 +397,7 @@ from agentcore_session_pool import BotoRuntime, RedisStore, SessionPool, load_co
 cfg = load_config("config.yaml")  # 和 handler 一起打包
 pool = SessionPool(
     cfg,
-    BotoRuntime(cfg.runtime.arn, cfg.runtime.region, cfg.runtime.qualifier),
+    BotoRuntime.from_config(cfg.runtime),
     store=RedisStore.from_url(os.environ["POOL_REDIS_URL"], name="my-agent"),
 )
 client = boto3.client("bedrock-agentcore", region_name=cfg.runtime.region)
@@ -431,7 +429,7 @@ def handler(event, context):
 
 ### 指標輸出（選用）
 
-`pool.snapshot()` 的數字可以送到 CloudWatch 或 OpenTelemetry。兩者都要自己啟動，不在借還的路徑上，設定好之後也不會把錯誤丟回你的程式（失敗會寫 log，數字下次再送）。
+`pool.metrics()` 的數字可以送到 CloudWatch 或 OpenTelemetry。兩者都要自己啟動，不在借還的路徑上，設定好之後也不會把錯誤丟回你的程式（失敗會寫 log，數字下次再送）。
 
 ```python
 from agentcore_session_pool.telemetry import EmfReporter, instrument_opentelemetry
@@ -452,14 +450,14 @@ instrument_opentelemetry(pool)
 
 | 數字 | CloudWatch（EMF） | OpenTelemetry |
 | --- | --- | --- |
-| 次數：`reused`、`created`、`false_warm`、`saturated`、`rate_limited`、`exhausted`、`overflow`、`stop_errors`、`store_errors`、`store_busy` 等 21 個 | 上一行之後的增加量，名稱改成 `Reused`、`FalseWarm` 這種寫法 | 累計值，`agentcore.session_pool.reused` 這種寫法 |
+| 次數：`reused`、`created`、`false_warm`、`saturated`、`rate_limited`、`exhausted`、`overflow`、`stop_errors`、`store_errors`、`store_busy`、`ping_errors` 等 22 個 | 上一行之後的增加量，名稱改成 `Reused`、`FalseWarm` 這種寫法 | 累計值，`agentcore.session_pool.reused` 這種寫法 |
 | 等待時間 `wait_s_total` | `WaitTime`（秒） | `agentcore.session_pool.wait_time`（秒） |
 | session 數 | `Free`、`Draining`、`Leased`、`Stopping` | `agentcore.session_pool.session.count`，以 `agentcore.session_pool.session.state` 屬性區分 |
 | 上限、等待中的呼叫 | `Capacity`、`Waiting` | `agentcore.session_pool.session.max`、`agentcore.session_pool.session.pending_requests` |
 | 使用率 | `Saturation`（0 到 1） | 無，用 leased 除以 max |
 
 - 不輸出比例（`reuse_rate`、`false_warm_rate`）：請在圖表上用次數相除，比例的平均不等於整體的比例。`wait_s_max` 是開機以來的最大值，也不輸出。
-- CloudWatch 的命名空間預設是 `AgentCoreSessionPool`，唯一的維度是 runtime 的 ID（不含帳號 ID）。可以用 `namespace`、`dimensions` 改。每一組不同的維度值會多出 29 個自訂指標，各自計費，不要放請求或 session 的 ID。CloudWatch 會默默丟掉的名稱或值（命名空間用了英數字與 `. - _ / # :`、空白以外的字元、太長、超過 30 個維度），這裡建立時就會拒絕。
+- CloudWatch 的命名空間預設是 `AgentCoreSessionPool`，唯一的維度是 runtime 的 ID（不含帳號 ID）。可以用 `namespace`、`dimensions` 改。每一組不同的維度值會多出 30 個自訂指標，各自計費，不要放請求或 session 的 ID。CloudWatch 會默默丟掉的名稱或值（命名空間用了英數字與 `. - _ / # :`、空白以外的字元、太長、超過 30 個維度），這裡建立時就會拒絕。
 - OpenTelemetry 的名稱比照它的資料庫連線池指標（`db.client.connection.*`）。一個 meter 上可以有多個池，用 `attributes` 區分，例如 `attributes={"pool": "chat"}`；新的池沿用已經不在的池的 `attributes`（例如重新設定後重建），次數會接著累加，不會掉回 0。
 - 多個 process：次數是各 process 自己的，加總即可。session 數在記憶體 store 也是各 process 自己的；共用的 store（Redis）則是每個 process 回報同一個池，要取最大值，不是加總。
 - store 連不上時，次數照常輸出，只少了 session 數（和 `Saturation`）。每次收集會讀一次 store；共用 store 是一次網路往返。
@@ -544,7 +542,7 @@ pool:
 ## 開發
 
 ```bash
-pip install -e ".[dev]"
+uv pip install -e . --group dev   # 開發用的套件是 PEP 735 dependency group；pip 25.1 起也可以 pip install -e . --group dev
 pytest --cov
 
 # RedisStore 的測試需要一個真的 Redis；沒設 TEST_REDIS_URL 時會略過

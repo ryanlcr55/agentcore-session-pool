@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import types
 import unittest
 import uuid
 from unittest import mock
@@ -35,6 +36,11 @@ def environment(min_free=2, **extra):
     return {"POOL_CONFIG": json.dumps(config), "POOL_NAME": "demo", **extra}
 
 
+def boto_runtime(runtime):
+    """Stands in for BotoRuntime: from_config() gives runtime."""
+    return types.SimpleNamespace(from_config=lambda *args, **kwargs: runtime)
+
+
 class KeepWarmHandler(unittest.TestCase):
     def setUp(self):
         self.module = load_handler()
@@ -49,7 +55,8 @@ class KeepWarmHandler(unittest.TestCase):
             self.urls.append((url, name))
             return self.store
 
-        for name, value in [("BotoRuntime", runtime), ("_store", from_url)]:
+        boto_runtime = types.SimpleNamespace(from_config=runtime)
+        for name, value in [("BotoRuntime", boto_runtime), ("_store", from_url)]:
             patcher = mock.patch.object(self.module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -103,7 +110,7 @@ class KeepWarmHandler(unittest.TestCase):
         env = environment(POOL_REDIS_URL="redis://r:6379/0")
         self.call(env)
         fresh = load_handler()  # the next call lands in a new environment
-        mock.patch.object(fresh, "BotoRuntime", lambda *a, **k: self.runtime).start()
+        mock.patch.object(fresh, "BotoRuntime", boto_runtime(self.runtime)).start()
         mock.patch.object(fresh, "_store", lambda url, name: self.store).start()
         self.addCleanup(mock.patch.stopall)
         self.module = fresh
@@ -137,8 +144,8 @@ class KeepWarmHandler(unittest.TestCase):
         # boto3 waits 60 s to connect and 60 s per read by default, longer than a tick
         # may take: a hung ping would end the call and leave its leased sessions behind.
         self.call(environment(POOL_REDIS_URL="redis://r:6379/0"))
-        (arn, region, qualifier), kwargs = self.runtime_args[0]
-        self.assertEqual((arn, region, qualifier), (ARN, "ap-northeast-1", "DEFAULT"))
+        (rt,), kwargs = self.runtime_args[0]
+        self.assertEqual((rt.arn, rt.region, rt.qualifier), (ARN, "ap-northeast-1", "DEFAULT"))
         config = kwargs["config"]
         attempts = config.retries["max_attempts"]
         self.assertLessEqual(attempts * (config.connect_timeout + config.read_timeout), 30)
@@ -185,7 +192,7 @@ class KeepWarmHandlerOnRedis(unittest.TestCase):
         self.addCleanup(
             lambda: [client.delete(k) for k in client.scan_iter(match=f"*{{{self.name}}}*")]
         )
-        patcher = mock.patch.object(self.module, "BotoRuntime", lambda *a, **k: self.runtime)
+        patcher = mock.patch.object(self.module, "BotoRuntime", boto_runtime(self.runtime))
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -207,7 +214,7 @@ class KeepWarmHandlerOnRedis(unittest.TestCase):
 
         from agentcore_session_pool import RedisStore, SessionPool, from_dict
 
-        store = RedisStore.from_url(os.environ["TEST_REDIS_URL"], self.name)
+        store = RedisStore.from_url(os.environ["TEST_REDIS_URL"], name=self.name)
         self.addCleanup(store.close)
         app = SessionPool(from_dict(config), FakeRuntime(), store=store, background_threads=0)
         lease = app.acquire()

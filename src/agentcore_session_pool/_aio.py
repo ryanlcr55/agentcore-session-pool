@@ -88,7 +88,7 @@ async def in_thread(
 
 def _start(target: Callable[[], object]) -> bool:
     try:
-        threading.Thread(target=target, name="session-pool-async", daemon=True).start()
+        threading.Thread(target=target, name="agentcore-session-pool-async", daemon=True).start()
     except RuntimeError:  # can't start new thread
         return False
     return True

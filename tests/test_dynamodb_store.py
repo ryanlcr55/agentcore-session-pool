@@ -26,6 +26,7 @@ import unittest
 import uuid
 from unittest import mock
 
+import agentcore_session_pool.stores._pause as pause_module
 from agentcore_session_pool import Lease, PoolState, StoreBusy, StoreUnavailable
 from agentcore_session_pool.limits import Grant
 from same_as_memory import SameAsMemoryStore
@@ -62,7 +63,7 @@ class OnDynamoDB:
     def setUp(self):
         self.client = dummy_session().client("dynamodb", endpoint_url=URL)
         self.table = f"pool-test-{uuid.uuid4().hex[:12]}"
-        DynamoDBStore.create_table(self.client, self.table)
+        DynamoDBStore(self.client, self.table, name="setup").create_tables()
         self.stores = []
         self.addCleanup(self.drop)
         super().setUp()
@@ -70,7 +71,7 @@ class OnDynamoDB:
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
         store = DynamoDBStore.from_table(
-            self.table, name, session=dummy_session(), endpoint_url=URL, **options
+            self.table, name=name, session=dummy_session(), endpoint_url=URL, **options
         )
         self.stores.append(store)
         return store
@@ -120,16 +121,16 @@ class TimesAsKeys(unittest.TestCase):
 
     def test_text_order_is_time_order(self):
         xs = self.floats()
-        by_text = sorted(xs, key=dynamodb_store._key)
+        by_text = sorted(xs, key=dynamodb_store.time_key)
         by_value = sorted(xs)
         self.assertEqual([x + 0.0 for x in by_text], [x + 0.0 for x in by_value])
 
     def test_every_digit_comes_back(self):
         for x in self.floats():
-            self.assertEqual(dynamodb_store._unkey(dynamodb_store._key(x)), x + 0.0)
+            self.assertEqual(dynamodb_store.key_time(dynamodb_store.time_key(x)), x + 0.0)
 
     def test_the_key_has_a_fixed_width(self):
-        self.assertEqual({len(dynamodb_store._key(x)) for x in self.floats()}, {16})
+        self.assertEqual({len(dynamodb_store.time_key(x)) for x in self.floats()}, {16})
 
 
 @needs_server
@@ -151,14 +152,14 @@ class Times(OnDynamoDB, unittest.TestCase):
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T)
         self.assertIsNone(store.acquire("b", self.T + 1, TTL, self.T, ANY))  # used at the cutoff
         just_before = math.nextafter(self.T, 0)
-        self.assertEqual(store.snapshot(just_before, ANY).free, 1)
+        self.assertEqual(store.state(just_before, ANY).free, 1)
         self.assertIsNotNone(store.acquire("b", self.T + 1, TTL, just_before, ANY))
 
     def test_the_age_cutoff_is_exact(self):
         store = self.new_store()
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T + 1)
-        self.assertEqual(store.snapshot(ANY, self.T).free, 0)  # created at the cutoff
-        self.assertEqual(store.snapshot(ANY, math.nextafter(self.T, 0)).free, 1)
+        self.assertEqual(store.state(ANY, self.T).free, 0)  # created at the cutoff
+        self.assertEqual(store.state(ANY, math.nextafter(self.T, 0)).free, 1)
 
     def test_a_session_idles_out_at_its_time_and_not_before(self):
         store = self.new_store()
@@ -204,7 +205,7 @@ class SentTwice(OnDynamoDB, unittest.TestCase):
         first = store._register("s1", "a", 5.0, 5.0 + TTL, 4, token=123)
         again = store._register("s1", "a", 5.0, 5.0 + TTL, 4, token=123)  # not "full"
         self.assertEqual(again, first)
-        self.assertEqual(store.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(store.state(ANY, ANY).leased, 1)
         self.assertIsNotNone(store.register("s2", "a", 5.0, TTL, 2))  # counted once
         self.assertIsNone(store.register("s3", "a", 5.0, TTL, 2))
         self.assertEqual(store.release(again, 6.0), "freed")
@@ -232,13 +233,13 @@ class OnePoolPerName(OnDynamoDB, unittest.TestCase):
         lease = there.acquire("b", 2, TTL, ANY, ANY)
         self.assertEqual(lease.session_id, "s1")
         self.assertIsNone(here.acquire("a", 3, TTL, ANY, ANY))
-        self.assertEqual(here.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(here.state(ANY, ANY).leased, 1)
 
     def test_pools_with_different_names_do_not_mix(self):
         one, other = self.new_store("one"), self.new_store("other")
         one.release(one.register("s1", "a", 0, TTL, 1), 1)
         self.assertIsNone(other.acquire("b", 2, TTL, ANY, ANY))
-        self.assertEqual(other.snapshot(ANY, ANY).total, 0)
+        self.assertEqual(other.state(ANY, ANY).total, 0)
         self.assertIsNotNone(other.register("s2", "b", 2, TTL, 1))  # its own capacity
         self.assertIsNotNone(one.take_grant(0, 60.0, 0.0))
         self.assertIsNotNone(other.take_grant(0, 60.0, 0.0))  # and its own schedule
@@ -254,7 +255,7 @@ class OnePoolPerName(OnDynamoDB, unittest.TestCase):
 
     def test_a_prefix_with_the_separator_is_refused(self):
         with self.assertRaises(ValueError):
-            DynamoDBStore(self.client, self.table, "agent", prefix="a#b")
+            DynamoDBStore(self.client, self.table, name="agent", prefix="a#b")
 
     def test_grants_from_before_the_data_was_lost_are_not_honoured(self):
         store = self.new_store()
@@ -265,7 +266,13 @@ class OnePoolPerName(OnDynamoDB, unittest.TestCase):
         store.return_grant(old)
         self.assertIsNone(store.take_grant(0, 60.0, 0.0))  # the new grant's slot is still taken
 
-    def test_create_table_makes_the_index_the_store_reads(self):
+    def test_create_tables_may_run_again(self):
+        store = DynamoDBStore(self.client, self.table, name="again")
+        store.create_tables()  # the table is there already: nothing to do
+        lease = store.register("s1", "me", 1000.0, 60.0, 10)
+        self.assertEqual(store.release(lease, 1001.0), "freed")
+
+    def test_create_tables_makes_the_index_the_store_reads(self):
         table = self.client.describe_table(TableName=self.table)["Table"]
         self.assertEqual(table["BillingModeSummary"]["BillingMode"], "PAY_PER_REQUEST")
         [index] = table["LocalSecondaryIndexes"]
@@ -274,7 +281,7 @@ class OnePoolPerName(OnDynamoDB, unittest.TestCase):
         self.assertEqual(keys, [("pool", "HASH"), ("state_at", "RANGE")])
 
     def test_a_store_given_its_own_client_works(self):
-        store = DynamoDBStore(self.client, self.table, "agent")
+        store = DynamoDBStore(self.client, self.table, name="agent")
         lease = store.register("s1", "me", 1000.0, 60.0, 10)
         self.assertEqual(store.release(lease, 1001.0), "freed")
         self.assertEqual(store.acquire("b", 1002.0, 60.0, ANY, ANY).session_id, "s1")
@@ -285,7 +292,7 @@ class OnePoolPerName(OnDynamoDB, unittest.TestCase):
         leases = [store.register(f"s{i}", "a", 0, 3600.0, 50) for i in range(40)]
         for i, lease in enumerate(leases[:30]):
             store.release(lease, 1 + i)
-        self.assertEqual(store.snapshot(ANY, ANY), PoolState(30, 0, 10, 0))
+        self.assertEqual(store.state(ANY, ANY), PoolState(30, 0, 10, 0))
         due = store.lease_due("k", 100, TTL, ANY, ANY, 50, 20)
         self.assertEqual(len(due), 20)
         self.assertEqual(
@@ -324,7 +331,7 @@ class Races(OnDynamoDB, unittest.TestCase):
         self.other = self.new_store("agent")
 
     def cut_in(self, before_write):
-        return DynamoDBStore(Cutting(self.client, before_write), self.table, "agent")
+        return DynamoDBStore(Cutting(self.client, before_write), self.table, name="agent")
 
     def test_a_borrow_that_loses_the_newest_session_takes_the_next(self):
         for name, used in [("older", 1), ("newest", 2)]:
@@ -343,26 +350,26 @@ class Races(OnDynamoDB, unittest.TestCase):
         self.other.release(self.other.register("s1", "a", 0, TTL, 4), 90)
         store = self.cut_in(lambda: self.other.mark_recreated("s1", 95))
         self.assertIsNone(store.pop_draining(100, ANY, 50))  # it was too old when read
-        self.assertEqual(self.other.snapshot(ANY, 50).free, 1)  # not any more
+        self.assertEqual(self.other.state(ANY, 50).free, 1)  # not any more
 
     def test_a_draining_session_taken_meanwhile_is_left_alone(self):
         self.other.release(self.other.register("s1", "a", 0, TTL, 4), 1)
         store = self.cut_in(lambda: self.other.pop_draining(100, 50, ANY))
         self.assertIsNone(store.pop_draining(100, 50, ANY))
-        self.assertEqual(self.other.snapshot(ANY, ANY).stopping, 1)
+        self.assertEqual(self.other.state(ANY, ANY).stopping, 1)
 
     def test_a_flush_skips_a_session_lent_meanwhile(self):
         self.other.release(self.other.register("s1", "a", 0, TTL, 4), 1)
         store = self.cut_in(lambda: self.other.acquire("b", 2, TTL, ANY, ANY))
         self.assertEqual(store.flush(3), [])
-        self.assertEqual(self.other.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(self.other.state(ANY, ANY).leased, 1)
 
     def test_a_flush_retires_a_session_returned_before_its_doom_was_written(self):
         # Review M1: lent when flush read it, back in the pool when flush marked it.
         lease = self.other.register("x", "a", 0, TTL, 4)
         store = self.cut_in(lambda: self.other.release(lease, 1))
         self.assertEqual(store.flush(2), ["x"])  # the old microVM is not lent again
-        self.assertEqual(self.other.snapshot(ANY, ANY).stopping, 1)
+        self.assertEqual(self.other.state(ANY, ANY).stopping, 1)
         self.assertIsNone(self.other.acquire("b", 3, TTL, ANY, ANY))
 
     def test_a_flush_dooms_a_session_lent_again_before_its_doom_was_written(self):
@@ -380,7 +387,7 @@ class Races(OnDynamoDB, unittest.TestCase):
         self.other.release(self.other.register("s1", "a", 0, TTL, 4), 1)
         store = self.cut_in(lambda: self.other.acquire("b", 2000, TTL, ANY, ANY))
         self.assertEqual(store.reap(1000, 900).idle_gone, [])
-        self.assertEqual(self.other.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(self.other.state(ANY, ANY).leased, 1)
 
 
 @needs_server
@@ -434,7 +441,7 @@ class Collisions(OnDynamoDB, unittest.TestCase):
         self.store = self.new_store("agent")
 
     def colliding_on(self, *sessions):
-        return DynamoDBStore(Conflicting(self.client, sessions), self.table, "agent")
+        return DynamoDBStore(Conflicting(self.client, sessions), self.table, name="agent")
 
     def test_reap_carries_on_past_a_session_it_cannot_forget_now(self):
         for name in "ab":
@@ -446,7 +453,7 @@ class Collisions(OnDynamoDB, unittest.TestCase):
         self.store.release(self.store.register("a", "x", 0, TTL, 4), 1)
         with self.assertRaises(StoreBusy):
             self.colliding_on("a").reap(1000, 900)
-        self.assertEqual(self.store.snapshot(ANY, ANY).free, 1)  # still held
+        self.assertEqual(self.store.state(ANY, ANY).free, 1)  # still held
 
 
 def client_error(code, status=400, operation="Query", reasons=None):
@@ -501,11 +508,11 @@ class Outage(unittest.TestCase):
 
     def store(self, error, **options):
         client = DeadClient(error)
-        return DynamoDBStore(client, "t", **options), client
+        return DynamoDBStore(client, "t", name="default", **options), client
 
     def clock(self):
         clock = Clock(0.0)
-        patcher = mock.patch.object(dynamodb_store, "_monotonic", clock)
+        patcher = mock.patch.object(pause_module, "_monotonic", clock)
         patcher.start()
         self.addCleanup(patcher.stop)
         return clock
@@ -528,7 +535,7 @@ class Outage(unittest.TestCase):
             lambda: store.take_grant(0, 1.0, 0.0),
             lambda: store.book_grant(0, 1.0, 0.0),
             lambda: store.return_grant(Grant(0.0, 1.0, seq=1)),
-            lambda: store.snapshot(ANY, ANY),
+            lambda: store.state(ANY, ANY),
             lambda: store.lead("k", 0, 30.0),
             lambda: store.resign("k"),
         ]
@@ -542,7 +549,7 @@ class Outage(unittest.TestCase):
             botocore.exceptions.NoCredentialsError(),
         ]
         for error in errors:
-            store, _ = self.store(error, retry_after_s=0)
+            store, _ = self.store(error, outage_pause_s=0)
             for call in self.every_call(store):
                 with self.subTest(error=type(error).__name__), self.assertRaises(StoreUnavailable):
                     call()
@@ -555,10 +562,10 @@ class Outage(unittest.TestCase):
             "TransactionConflictException",
         ]:
             with self.subTest(code=code):
-                store, client = self.store(client_error(code), retry_after_s=60)
+                store, client = self.store(client_error(code), outage_pause_s=60)
                 for _ in range(3):
                     with self.assertRaises(StoreBusy):
-                        store.snapshot(ANY, ANY)
+                        store.state(ANY, ANY)
                 self.assertEqual(client.calls, 3)  # no pause: the next call goes through
 
     def test_a_transaction_that_keeps_conflicting_is_busy(self):
@@ -584,7 +591,7 @@ class Outage(unittest.TestCase):
             return {}
 
         client.transact_write_items = transact
-        store = DynamoDBStore(client, "t")
+        store = DynamoDBStore(client, "t", name="default")
         self.assertIsNotNone(store.register("s1", "a", 0, TTL, 4))
         self.assertEqual(client.calls, 2)
 
@@ -594,9 +601,9 @@ class Outage(unittest.TestCase):
         self.enterContext(mock.patch.object(dynamodb_store, "_sleep", lambda s: None))
         clock = self.clock()
         timeout = botocore.exceptions.ReadTimeoutError(endpoint_url="x")
-        store, client = self.store(timeout, retry_after_s=5)
+        store, client = self.store(timeout, outage_pause_s=5)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         clock.t = 6
         client.error = client_error("TransactionCanceledException", reasons=["TransactionConflict"])
         with self.assertRaises(StoreBusy):
@@ -628,7 +635,9 @@ class Outage(unittest.TestCase):
             return {}
 
         client.transact_write_items = transact
-        self.assertIsNotNone(DynamoDBStore(client, "t").register("s1", "a", 0, TTL, 4))
+        self.assertIsNotNone(
+            DynamoDBStore(client, "t", name="default").register("s1", "a", 0, TTL, 4)
+        )
         self.assertEqual(client.calls, 8)
         self.assertLessEqual(sum(slept), 0.26)
 
@@ -641,38 +650,38 @@ class Outage(unittest.TestCase):
             client_error("ServiceUnavailable", status=503),
         ]:
             with self.subTest(error=str(error)):
-                store, client = self.store(error, retry_after_s=60)
+                store, client = self.store(error, outage_pause_s=60)
                 for _ in range(3):
                     with self.assertRaises(StoreUnavailable) as caught:
-                        store.snapshot(ANY, ANY)
+                        store.state(ANY, ANY)
                     self.assertNotIsInstance(caught.exception, StoreBusy)
                 self.assertEqual(client.calls, 1)
 
     def test_an_answer_does_not_stop_the_next_call(self):
         for code in ["AccessDeniedException", "ResourceNotFoundException", "ValidationException"]:
             with self.subTest(code=code):
-                store, client = self.store(client_error(code), retry_after_s=60)
+                store, client = self.store(client_error(code), outage_pause_s=60)
                 for _ in range(2):
                     with self.assertRaises(StoreUnavailable):
-                        store.snapshot(ANY, ANY)
+                        store.state(ANY, ANY)
                 self.assertEqual(client.calls, 2)
 
     def test_it_tries_again_after_a_moment(self):
         clock = self.clock()
         store, client = self.store(
-            botocore.exceptions.ReadTimeoutError(endpoint_url="x"), retry_after_s=5
+            botocore.exceptions.ReadTimeoutError(endpoint_url="x"), outage_pause_s=5
         )
         for clock.t, tried in [(0, 1), (4.9, 1), (5, 2), (9.9, 2), (10, 3)]:
             with self.assertRaises(StoreUnavailable):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertEqual(client.calls, tried, clock.t)
 
     def test_while_one_caller_finds_out_the_others_do_not_wait(self):
         clock = self.clock()
         client = SlowDeadClient(botocore.exceptions.ReadTimeoutError(endpoint_url="x"))
-        store = DynamoDBStore(client, "t", retry_after_s=5)
+        store = DynamoDBStore(client, "t", name="default", outage_pause_s=5)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         clock.t = 6
         client.hold.clear()
         probe = threading.Thread(target=self.assertRaises, args=(StoreUnavailable, store.flush, 0))
@@ -680,7 +689,7 @@ class Outage(unittest.TestCase):
         self.assertTrue(client.trying.wait(5))
         for _ in range(5):
             with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
         client.hold.set()
         probe.join(5)
         self.assertEqual(client.calls, 2)
@@ -688,10 +697,10 @@ class Outage(unittest.TestCase):
     def test_once_it_answers_everyone_goes_through_again(self):
         clock = self.clock()
         store, client = self.store(
-            botocore.exceptions.EndpointConnectionError(endpoint_url="x"), retry_after_s=5
+            botocore.exceptions.EndpointConnectionError(endpoint_url="x"), outage_pause_s=5
         )
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         client.error = None
         clock.t = 6
         self.assertEqual([store.flush(0) for _ in range(3)], [[]] * 3)
@@ -700,13 +709,13 @@ class Outage(unittest.TestCase):
         error = client_error("AccessDeniedException")
         store, _ = self.store(error)
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertIs(caught.exception.__cause__, error)
         self.assertIn("AccessDeniedException", str(caught.exception))
 
     def test_a_pool_whose_table_cannot_be_reached_still_serves(self):
         store = DynamoDBStore.from_table(
-            "t", session=dummy_session(), endpoint_url=NOBODY_LISTENS, timeout_s=0.2
+            "t", name="default", session=dummy_session(), endpoint_url=NOBODY_LISTENS, timeout_s=0.2
         )
         self.addCleanup(store.close)
         pool, _, runtime = make(clock=REAL_TIME, store=store)
@@ -721,18 +730,36 @@ class Outage(unittest.TestCase):
 
     def test_a_forked_process_makes_a_client_of_its_own(self):
         store = DynamoDBStore.from_table(
-            "t", session=dummy_session(), endpoint_url=NOBODY_LISTENS, retry_after_s=0
+            "t",
+            name="default",
+            session=dummy_session(),
+            endpoint_url=NOBODY_LISTENS,
+            outage_pause_s=0,
         )
-        self.addCleanup(store.close)
         parents = store._client
-        forked = mock.patch.object(dynamodb_store.os, "getpid", return_value=-1)
-        with forked, self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+        self.addCleanup(parents.close)
+        store._reset_after_fork()  # as a fork does in the child
+        store.close()  # nothing of its own yet: the parent's client is left alone
+        with self.assertRaises(StoreUnavailable):
+            store.state(ANY, ANY)
         self.assertIsNot(store._client, parents)
+        self.addCleanup(store.close)
+
+    def test_a_store_given_its_client_before_the_fork_says_so(self):
+        client = dummy_session().client("dynamodb", endpoint_url=NOBODY_LISTENS)
+        self.addCleanup(client.close)
+        store = DynamoDBStore(client, "t", name="default")
+        store._reset_after_fork()
+        with self.assertRaisesRegex(RuntimeError, "fork"):
+            store.state(ANY, ANY)
 
     def test_from_table_gives_up_quickly(self):
         store = DynamoDBStore.from_table(
-            "t", session=dummy_session(), endpoint_url=NOBODY_LISTENS, max_connections=7
+            "t",
+            name="default",
+            session=dummy_session(),
+            endpoint_url=NOBODY_LISTENS,
+            max_connections=7,
         )
         self.addCleanup(store.close)
         config = store._client.meta.config
@@ -762,7 +789,7 @@ class Unplugged:
 class AfterAnOutage(OnDynamoDB, unittest.TestCase):
     def test_sessions_returned_while_the_table_was_away_are_lent_again(self):
         client = Unplugged(self.client)
-        store = DynamoDBStore(client, self.table, "p", retry_after_s=0.05)
+        store = DynamoDBStore(client, self.table, name="p", outage_pause_s=0.05)
         pool, _, runtime = make(capacity=10, clock=REAL_TIME, store=store)
         leases = [pool.acquire() for _ in range(9)]
         client.down = True
@@ -823,7 +850,7 @@ class ManyProcesses(OnDynamoDB, unittest.TestCase):
         results = self.together("borrow", "agent", 100)
         self.assertEqual([(r["shared"], r["stale"]) for r in results], [(0, 0)] * 4)
         self.assertTrue(all(r["borrowed"] > 0 for r in results), results)
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (3, 0, 0))
 
     def test_processes_keep_one_rate_of_new_sessions_between_them(self):
@@ -839,7 +866,7 @@ class ManyProcesses(OnDynamoDB, unittest.TestCase):
         results = self.together("keep", "agent", 1.5, 5)
         self.assertEqual(sum(r["prewarmed"] for r in results), 5, results)
         self.assertTrue(all(r["stopped"] for r in results), results)
-        self.assertEqual(self.new_store("agent").snapshot(ANY, ANY).free, 5)
+        self.assertEqual(self.new_store("agent").state(ANY, ANY).free, 5)
 
     def test_a_lease_whose_process_died_is_taken_back_and_its_session_stopped(self):
         [dead] = self.together("crash", "agent", 0.5, processes=1)
@@ -853,7 +880,7 @@ class ManyProcesses(OnDynamoDB, unittest.TestCase):
             pool.housekeep()
             time.sleep(0.05)
         self.assertEqual(runtime.stopped, [dead["session"]])
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (1, 0, 0))
         late = Lease(dead["session"], dead["token"], "gone", 0.0, False)
         self.assertEqual(store.release(late, time.time()), "stale")

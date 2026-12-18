@@ -312,7 +312,7 @@ class OneBlockAtATime(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(RuntimeError), block:
                 pass
         self.assertEqual(
-            (pool.state().free, pool.state().leased, pool.stats.stale_releases), (1, 0, 0)
+            (pool.state().free, pool.state().leased, pool.stats.stale_leases), (1, 0, 0)
         )
 
     async def test_a_finished_block_can_be_used_again(self):

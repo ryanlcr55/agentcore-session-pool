@@ -34,16 +34,22 @@ pool's keys and not others leaves sessions that are never lent and never leave.
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from queue import Empty, LifoQueue
 from typing import Any, Protocol, cast
 
-from ..limits import Grant
-from .base import Lease, PoolState, ReapResult, ReleaseResult, StoreBusy, StoreUnavailable
+from ..limits import Grant, first_seq
+from ._pause import OutagePause
+from .base import (
+    PREFIX,
+    Lease,
+    PoolState,
+    ReapResult,
+    ReleaseResult,
+    StoreBusy,
+    StoreUnavailable,
+)
 
-_PREFIX = "agentcore-session-pool"
-_monotonic = time.monotonic  # what "try again in a moment" is timed by
 _PARTS = (
     "created",
     "holder",
@@ -277,7 +283,7 @@ end
 return 1
 """,
     # idle_cutoff, age_cutoff -> {free, draining, leased, stopping}
-    "snapshot": """
+    "state": """
 local age_cutoff, lendable = num(ARGV[2]), 0
 for _, session in ipairs(call('ZRANGEBYSCORE', free, '(' .. ARGV[1], '+inf')) do
   if num(call('HGET', created, session)) > age_cutoff then lendable = lendable + 1 end
@@ -324,12 +330,12 @@ class RedisStore:
     def __init__(
         self,
         client: _Client,
-        name: str = "default",
         *,
+        name: str,
         returns_client: _Client | None = None,
-        prefix: str = _PREFIX,
+        prefix: str = PREFIX,
         server_time: bool = True,
-        retry_after_s: float = 1.0,
+        outage_pause_s: float = 1.0,
     ) -> None:
         """client: a redis.Redis, or a redis.cluster.RedisCluster for a cluster of more
         than one shard. Give it timeouts, and no more than one retry: left to its
@@ -345,7 +351,7 @@ class RedisStore:
         server_time: time new sessions and the keepers' lead by Redis's clock, which
         every caller shares, and not by each caller's own. False is for a Redis that
         does not let a script read the time.
-        retry_after_s: after Redis could not be reached, fail every call at once for
+        outage_pause_s: after Redis could not be reached, fail every call at once for
         this long, then let one call try again while the rest still fail at once.
         Callers then do not each wait for a timeout of their own."""
         import redis
@@ -362,9 +368,8 @@ class RedisStore:
             for method, body in _SCRIPTS.items()
         }
         self._server_time = server_time
-        self._retry_after_s = retry_after_s
-        self._try_again_at: float | None = None  # set while Redis is unreachable
-        self._unreachable_because = ""
+        self._outage = OutagePause("redis", outage_pause_s)
+        self._own_pools: list[Any] = []  # from_url's: close() disconnects them too
         errors = redis.exceptions
         # A cluster client that finds no node raises outside the RedisError family.
         self._error = (errors.RedisError, errors.RedisClusterException)
@@ -379,15 +384,16 @@ class RedisStore:
     def from_url(
         cls,
         url: str,
-        name: str = "default",
         *,
+        name: str,
         timeout_s: float = 0.5,
         max_connections: int = 100,
-        prefix: str = _PREFIX,
+        prefix: str = PREFIX,
         server_time: bool = True,
-        retry_after_s: float = 1.0,
+        outage_pause_s: float = 1.0,
     ) -> RedisStore:
-        """A store with a client of its own, e.g. from_url("rediss://host:6379/0", "my-agent").
+        """A store with a client of its own, e.g.
+        from_url("rediss://host:6379/0", name="my-agent").
         timeout_s is for connecting, for each reply, and for a free connection. A call
         that fails is sent once more right away, which is what a connection the server
         has closed needs; after that the store counts as unreachable.
@@ -409,18 +415,19 @@ class RedisStore:
                 socket_connect_timeout=timeout_s,
                 retry=Retry(NoBackoff(), 1),
             )
-            client = redis.Redis(connection_pool=pool)
-            client.auto_close_connection_pool = True  # closed with the client
-            return client
+            return redis.Redis(connection_pool=pool)
 
-        return cls(
-            client_of(max_connections),
-            name,
-            returns_client=client_of(max(2, max_connections // 10)),
+        borrows, returns = client_of(max_connections), client_of(max(2, max_connections // 10))
+        store = cls(
+            borrows,
+            name=name,
+            returns_client=returns,
             prefix=prefix,
             server_time=server_time,
-            retry_after_s=retry_after_s,
+            outage_pause_s=outage_pause_s,
         )
+        store._own_pools = [borrows.connection_pool, returns.connection_pool]
+        return store
 
     def close(self) -> None:
         """Close the clients' connections: for a store made by from_url, whose clients
@@ -428,25 +435,23 @@ class RedisStore:
         self._client.close()
         if self._returns_client is not self._client:
             self._returns_client.close()
+        for pool in self._own_pools:  # redis-py 5.0.0's close() leaves the pool open
+            pool.disconnect()
 
     def _run(self, method: str, *args: str | int) -> Any:
-        try_again_at = self._try_again_at
-        if try_again_at is not None:  # unreachable when last tried
-            now = _monotonic()
-            if now < try_again_at:
-                raise StoreUnavailable(f"redis, a moment ago: {self._unreachable_because}")
-            # This call finds out. Until it has its answer, the others still fail at once.
-            self._try_again_at = now + self._retry_after_s
+        self._outage.check()
         try:
             reply = self._scripts[method](keys=self._keys, args=args)
         except _AllConnectionsBusy as error:  # not unreachable: the others go on
+            self._outage.answered()
             raise StoreBusy(f"redis: {error}") from error
         except self._error as error:
-            gone = isinstance(error, self._unreachable)  # any other error is an answer
-            self._unreachable_because = str(error)
-            self._try_again_at = _monotonic() + self._retry_after_s if gone else None
+            if isinstance(error, self._unreachable):
+                self._outage.down(error)
+            else:  # any other error is an answer
+                self._outage.answered()
             raise StoreUnavailable(f"redis: {error}") from error
-        self._try_again_at = None
+        self._outage.answered()
         return reply
 
     # -- contract -------------------------------------------------------
@@ -517,10 +522,8 @@ class RedisStore:
     def return_grant(self, grant: Grant) -> None:
         self._run("return_grant", _num(grant.slot), grant.seq)
 
-    def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
-        free, draining, leased, stopping = self._run(
-            "snapshot", _num(idle_cutoff), _num(age_cutoff)
-        )
+    def state(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
+        free, draining, leased, stopping = self._run("state", _num(idle_cutoff), _num(age_cutoff))
         return PoolState(free, draining, leased, stopping)
 
     def lead(self, holder: str, now: float, ttl_s: float) -> bool:
@@ -531,13 +534,9 @@ class RedisStore:
         self._run("resign", holder)
 
     def _grant(self, now: float, interval_s: float, tolerance_s: float, book: bool) -> Any:
-        # A schedule's count starts at the time in microseconds, not at zero: one made
-        # again after Redis lost its data starts above every number the old one gave
-        # out, so a grant from before cannot pass for one of its own.
-        first_seq = time.time_ns() // 1000
         spacing = (_num(interval_s), _num(tolerance_s))
         clock = (int(book), int(self._server_time))
-        return self._run("grant", _num(now), *spacing, *clock, first_seq)
+        return self._run("grant", _num(now), *spacing, *clock, first_seq())
 
 
 def _num(value: float) -> str:

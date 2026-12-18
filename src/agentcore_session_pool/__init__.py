@@ -1,8 +1,11 @@
 """Session pool for stateless agents on Amazon Bedrock AgentCore Runtime."""
 
-from .config import Config, ConfigError, from_dict, load_config
+from .borrow import Borrowed, SessionContext
+from .config import Config, from_dict, load_config
+from .errors import ConfigError, PoolExhausted, SessionPoolError
 from .keeper import Keeper
-from .pool import Borrowed, PoolExhausted, SessionPool, new_session_id
+from .metrics import Stats
+from .pool import SessionPool, new_session_id
 from .runtime import BotoRuntime, RuntimeClient
 from .stores import (
     DynamoDBStore,
@@ -32,8 +35,11 @@ __all__ = [
     "PostgresStore",
     "RedisStore",
     "RuntimeClient",
+    "SessionContext",
     "SessionPool",
+    "SessionPoolError",
     "SessionStore",
+    "Stats",
     "StoreBusy",
     "StoreUnavailable",
     "__version__",

@@ -1,12 +1,15 @@
+"""Where the pool keeps its sessions: MemoryStore for one process, the others for many.
+
+A store of your own implements SessionStore; Grant, Lease, PoolState, ReapResult and
+ReleaseResult are the types its methods take and return.
+"""
+
+from ..limits import Grant
 from .base import (
-    FREE,
-    LEASED,
-    STOPPING,
     Lease,
     PoolState,
     ReapResult,
     ReleaseResult,
-    SessionRecord,
     SessionStore,
     StoreBusy,
     StoreUnavailable,
@@ -17,10 +20,8 @@ from .postgres import PostgresStore
 from .redis import RedisStore
 
 __all__ = [
-    "FREE",
-    "LEASED",
-    "STOPPING",
     "DynamoDBStore",
+    "Grant",
     "Lease",
     "MemoryStore",
     "PoolState",
@@ -28,7 +29,6 @@ __all__ = [
     "ReapResult",
     "RedisStore",
     "ReleaseResult",
-    "SessionRecord",
     "SessionStore",
     "StoreBusy",
     "StoreUnavailable",

@@ -89,28 +89,42 @@ WITH clock AS (
 )"""
 
 STATEMENTS = {
-    # The newest free session, locked alone (locking more would hide them from other
-    # borrowers): lent, or set aside if it is too old -> (session, L or A); none: no row
+    # The newest lendable session, locked alone (locking more would hide them from other
+    # borrowers), lent; and every free one above it that is too old to lend set aside,
+    # as a borrow walking down from the newest would -> (session, L or A) for each; no
+    # row: nothing lendable
     "acquire": """\
 WITH mine AS (
     SELECT session, state FROM {s}.sessions
     WHERE %(again)s AND pool = %(pool)s AND state IN ('L', 'A') AND token = %(token)s
 ), top AS (
-    SELECT session, created > %(age)s AS young FROM {s}.sessions
-    WHERE pool = %(pool)s AND state = 'F' AND used > %(idle)s AND NOT EXISTS (SELECT FROM mine)
+    SELECT session, used FROM {s}.sessions
+    WHERE pool = %(pool)s AND state = 'F' AND used > %(idle)s AND created > %(age)s
+      AND NOT EXISTS (SELECT FROM mine)
     ORDER BY used DESC LIMIT 1
+    FOR UPDATE SKIP LOCKED
+), old AS (
+    SELECT session FROM {s}.sessions
+    WHERE pool = %(pool)s AND state = 'F' AND created <= %(age)s
+      AND used > greatest(%(idle)s, coalesce((SELECT used FROM top), '-infinity'))
+      AND NOT EXISTS (SELECT FROM mine)
     FOR UPDATE SKIP LOCKED
 ), lent AS (
     UPDATE {s}.sessions AS s
-    SET state = CASE WHEN top.young THEN 'L' ELSE 'A' END,
-        token = %(token)s,
-        owner = CASE WHEN top.young THEN %(owner)s END,
-        lease_ends = CASE WHEN top.young THEN %(ends)s END
+    SET state = 'L', token = %(token)s, owner = %(owner)s, lease_ends = %(ends)s
     FROM top
     WHERE s.pool = %(pool)s AND s.session = top.session
     RETURNING s.session, s.state
+), aged AS (
+    UPDATE {s}.sessions AS s
+    SET state = 'A', token = %(token)s
+    FROM old
+    WHERE s.pool = %(pool)s AND s.session = old.session
+    RETURNING s.session, s.state
 )
-SELECT session, state FROM lent UNION ALL SELECT session, state FROM mine""",
+SELECT session, state FROM lent
+UNION ALL SELECT session, state FROM aged
+UNION ALL SELECT session, state FROM mine""",
     # -> token: the new lease's, or the one this very call made before (sent again)
     "register": """\
 WITH mine AS (
@@ -313,7 +327,7 @@ RETURNING 1""",
     "resign": """\
 UPDATE {s}.pools SET leader = NULL, lead_ends = NULL
 WHERE pool = %(pool)s AND leader = %(holder)s""",
-    "snapshot": """\
+    "state": """\
 SELECT
     count(*) FILTER (WHERE state = 'F' AND used > %(idle)s AND created > %(age)s),
     count(*) FILTER (WHERE state = 'A' OR (state = 'F'

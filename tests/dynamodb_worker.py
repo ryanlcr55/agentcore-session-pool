@@ -16,7 +16,7 @@ from redis_worker import borrow, crash, grants, keep
 
 
 def main(mode, url, table, name, folder, *args):
-    store = DynamoDBStore.from_table(table, name, endpoint_url=url, region="us-east-1")
+    store = DynamoDBStore.from_table(table, name=name, endpoint_url=url, region="us-east-1")
     os.close(os.open(os.path.join(folder, f"ready-{os.getpid()}"), os.O_CREAT | os.O_EXCL))
     while not os.path.exists(os.path.join(folder, "go")):
         time.sleep(0.001)

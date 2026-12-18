@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -20,6 +21,7 @@ from agentcore_session_pool import (
     Keeper,
     MemoryStore,
     PoolExhausted,
+    SessionPoolError,
     StoreUnavailable,
     from_dict,
     load_config,
@@ -73,7 +75,7 @@ class BorrowReturn(unittest.TestCase):
 
         def grab():
             barrier.wait()
-            return pool.try_acquire(count_saturation=False)
+            return pool.try_acquire()
 
         with ThreadPoolExecutor(50) as ex:
             got = [lease for lease in ex.map(lambda _: grab(), range(50)) if lease]
@@ -191,7 +193,7 @@ class Leases(unittest.TestCase):
         clock.advance(121)
         Keeper(pool).tick()
         self.assertEqual(rt.stopped, [a.session_id])
-        self.assertEqual(pool.stats.lease_expired, 1)
+        self.assertEqual(pool.stats.leases_expired, 1)
         self.assertEqual(pool.state().total, 0)
 
     def test_stale_holder_cannot_release_or_renew(self):
@@ -201,7 +203,7 @@ class Leases(unittest.TestCase):
         Keeper(pool).tick()
         pool.release(a)
         self.assertFalse(pool.renew(a))
-        self.assertEqual(pool.stats.stale_releases, 2)
+        self.assertEqual(pool.stats.stale_leases, 2)
         self.assertEqual(pool.state().total, 0)
 
     def test_fencing_token_protects_a_relent_session(self):
@@ -295,9 +297,9 @@ class KeepWarm(unittest.TestCase):
 class BotoClients(unittest.TestCase):
     """How BotoRuntime builds its clients, against a stand-in for the boto3 module."""
 
-    ARN = "arn:aws:bedrock-agentcore:region:account:runtime/rt-1"
+    ARN = "arn:aws:bedrock-agentcore:ap-northeast-1:123456789012:runtime/rt-1"
 
-    def build(self, **kwargs):
+    def build(self, arn=ARN, make=BotoRuntime, **kwargs):
         made = []
 
         def client(name, **options):
@@ -305,20 +307,96 @@ class BotoClients(unittest.TestCase):
             return object()
 
         with mock.patch.dict(sys.modules, {"boto3": types.SimpleNamespace(client=client)}):
-            BotoRuntime(self.ARN, "ap-northeast-1", **kwargs)
-        return made
+            runtime = make(arn, **kwargs)
+        return made, runtime
 
     def test_clients_use_boto3s_own_settings_unless_told_otherwise(self):
         options = {"region_name": "ap-northeast-1", "config": None}
         self.assertEqual(
-            self.build(),
+            self.build()[0],
             [("bedrock-agentcore", options), ("bedrock-agentcore-control", options)],
         )
 
     def test_connection_settings_reach_both_clients(self):
         settings = object()  # a botocore Config: timeouts, retries, connection pool
-        made = self.build(qualifier="prod", config=settings)
+        made, _ = self.build(qualifier="prod", config=settings)
         self.assertEqual([options["config"] for _, options in made], [settings, settings])
+
+    def test_the_region_is_the_arns_unless_given(self):
+        made, _ = self.build(region="us-west-2")
+        self.assertEqual({options["region_name"] for _, options in made}, {"us-west-2"})
+        with self.assertRaises(ValueError):
+            self.build("rt-1")  # not an ARN: nothing to take the region from
+
+    def test_clients_come_from_the_session_given(self):
+        made = []
+
+        class Session:
+            def client(self, name, **options):
+                made.append((name, options))
+                return object()
+
+        BotoRuntime(self.ARN, session=Session())
+        self.assertEqual(
+            [name for name, _ in made], ["bedrock-agentcore", "bedrock-agentcore-control"]
+        )
+
+    def test_from_config_takes_the_runtime_section(self):
+        cfg = from_dict({"runtime": {"arn": self.ARN, "qualifier": "prod"}})
+        settings = object()
+        made, runtime = self.build(cfg.runtime, make=BotoRuntime.from_config, config=settings)
+        self.assertEqual((runtime.arn, runtime.qualifier), (self.ARN, "prod"))
+        self.assertEqual(
+            {(options["region_name"], options["config"]) for _, options in made},
+            {("ap-northeast-1", settings)},
+        )
+        cfg = from_dict({"runtime": {"arn": self.ARN, "region": "eu-west-1"}})
+        made, _ = self.build(cfg.runtime, make=BotoRuntime.from_config)
+        self.assertEqual({options["region_name"] for _, options in made}, {"eu-west-1"})
+        with self.assertRaises(ConfigError):
+            BotoRuntime.from_config(from_dict({}).runtime)  # no runtime.arn
+
+
+class BotoLifecycle(unittest.TestCase):
+    """BotoRuntime.get_lifecycle on real boto3 clients, answered by botocore's Stubber."""
+
+    def setUp(self):
+        try:
+            import boto3
+            from botocore.stub import Stubber
+        except ImportError:
+            self.skipTest("boto3 is not installed")
+        session = boto3.session.Session(
+            aws_access_key_id="test", aws_secret_access_key="test", region_name="us-east-1"
+        )
+        self.runtime = BotoRuntime(BotoClients.ARN, session=session)
+        self.stub = Stubber(self.runtime._control)
+        self.enterContext(self.stub)
+
+    def answer(self, lifecycle):
+        return {
+            "agentRuntimeArn": BotoClients.ARN,
+            "agentRuntimeName": "rt",
+            "agentRuntimeId": "rt-1",
+            "agentRuntimeVersion": "1",
+            "createdAt": "2026-12-15T00:00:00Z",
+            "lastUpdatedAt": "2026-12-15T00:00:00Z",
+            "roleArn": "arn:aws:iam::123456789012:role/rt",
+            "status": "READY",
+            "lifecycleConfiguration": lifecycle,
+        }
+
+    def test_reads_the_runtimes_timeouts(self):
+        lifecycle = {"idleRuntimeSessionTimeout": 300, "maxLifetime": 3600}
+        self.stub.add_response(
+            "get_agent_runtime", self.answer(lifecycle), {"agentRuntimeId": "rt-1"}
+        )
+        self.assertEqual(self.runtime.get_lifecycle(), (300.0, 3600.0))
+        self.assertEqual(self.runtime._control.meta.region_name, "ap-northeast-1")  # the ARN's
+
+    def test_timeouts_left_out_are_the_service_defaults(self):
+        self.stub.add_response("get_agent_runtime", self.answer({}), {"agentRuntimeId": "rt-1"})
+        self.assertEqual(self.runtime.get_lifecycle(), (900.0, 28800.0))
 
 
 class BotoStop(unittest.TestCase):
@@ -513,9 +591,9 @@ class ReturnsOwed(unittest.TestCase):
         clock.advance(200)
         store.reap(clock(), IDLE)  # another process found the lease run out
         pool.housekeep()
-        self.assertEqual(pool.stats.stale_releases, 1)
+        self.assertEqual(pool.stats.stale_leases, 1)
         pool.housekeep()
-        self.assertEqual(pool.stats.stale_releases, 1)  # asked once, not at every pass
+        self.assertEqual(pool.stats.stale_leases, 1)  # asked once, not at every pass
 
     def test_a_forked_child_does_not_make_its_parents_returns(self):
         pool, clock, *_ = self.lost_return()
@@ -573,7 +651,7 @@ class Resilience(unittest.TestCase):
 
     def test_store_outage_does_not_fail_a_caller_who_found_the_pool_full(self):
         class NoSnapshot(MemoryStore):
-            def snapshot(self, idle_cutoff, age_cutoff):
+            def state(self, idle_cutoff, age_cutoff):
                 raise StoreUnavailable("redis is down")
 
         pool, _, _ = make(capacity=1, store=NoSnapshot())
@@ -625,7 +703,7 @@ class Resilience(unittest.TestCase):
         pool, _, _ = make(store=Down())
         lease = pool.try_acquire()
         self.assertTrue(pool.renew(lease))  # not known to be lost: keep going
-        self.assertEqual((pool.stats.store_errors, pool.stats.stale_releases), (1, 0))
+        self.assertEqual((pool.stats.store_errors, pool.stats.stale_leases), (1, 0))
 
     def test_stop_failure_does_not_break_release(self):
         class Flaky(FakeRuntime):
@@ -701,6 +779,28 @@ class ConfigFile(unittest.TestCase):
         ):
             with self.subTest(bad=bad), self.assertRaises(ConfigError):
                 from_dict(bad)
+
+    def test_a_choice_names_the_values_it_takes(self):
+        for section, key, choices in (
+            ("pool", "on_exhausted", "'error', 'overflow'"),
+            ("session", "on_retire", "'expire', 'stop'"),
+        ):
+            with self.subTest(key=key), self.assertRaises(ConfigError) as caught:
+                from_dict({section: {key: "panic"}})
+            self.assertIn(f"{section}.{key} must be one of {choices}", str(caught.exception))
+
+    def test_a_config_cannot_be_changed_once_made(self):
+        cfg = from_dict({})
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            cfg.pool.capacity = 5  # type: ignore[misc]
+        changed = dataclasses.replace(cfg, pool=dataclasses.replace(cfg.pool, capacity=5))
+        self.assertEqual((cfg.pool.capacity, changed.validate().pool.capacity), (100, 5))
+
+    def test_config_errors_are_value_errors_of_this_package(self):
+        with self.assertRaises(ConfigError) as caught:
+            from_dict({"pool": {"capacity": 0}})
+        self.assertIsInstance(caught.exception, ValueError)
+        self.assertIsInstance(caught.exception, SessionPoolError)
 
     def test_keep_warm_time_windows_are_gone(self):
         # When to keep sessions warm is up to whatever runs the Keeper (a cron, an

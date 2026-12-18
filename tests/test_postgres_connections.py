@@ -109,13 +109,13 @@ class Deadline(unittest.TestCase):
 
     def store(self, timeout_s=0.2, **pool_options):
         pool = StuckPool(**pool_options)
-        return PostgresStore(pool, "t", timeout_s=timeout_s, retry_after_s=60), pool
+        return PostgresStore(pool, name="t", timeout_s=timeout_s, outage_pause_s=60), pool
 
     def test_a_statement_with_no_answer_fails_at_the_deadline(self):
         store, pool = self.store(timeout_s=0.2)
         started = time.monotonic()
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         took = time.monotonic() - started
         self.assertNotIsInstance(caught.exception, StoreBusy)
         self.assertGreaterEqual(took, 0.2)
@@ -125,7 +125,7 @@ class Deadline(unittest.TestCase):
     def test_the_next_calls_are_turned_away_at_once(self):
         store, pool = self.store(timeout_s=0.1)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         started = time.monotonic()
         with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
             store.flush(0)
@@ -159,10 +159,10 @@ class Deadline(unittest.TestCase):
     def test_a_store_given_a_pool_without_timeout_s_keeps_the_pools(self):
         pool = StuckPool()
         pool.timeout = 0.1
-        store = PostgresStore(pool, "t", retry_after_s=60)
+        store = PostgresStore(pool, name="t", outage_pause_s=60)
         started = time.monotonic()
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertLess(time.monotonic() - started, 0.1 + postgres_store._SLACK_S + 0.2)
 
 
@@ -207,19 +207,19 @@ class BusyOrDown(unittest.TestCase):
         pool = StuckPool(answer_after=0)
         pool.stats = {"pool_available": 0, "connections_errors": 0, **stats}
         pool.no_connection = psycopg_pool.PoolTimeout("couldn't get a connection")
-        return PostgresStore(pool, "t", timeout_s=0.1, retry_after_s=60), pool
+        return PostgresStore(pool, name="t", timeout_s=0.1, outage_pause_s=60), pool
 
     def test_a_pool_still_growing_is_busy(self):
         store, _ = self.store()
         store._lane.out = 1  # one in use, of 4 it may have
         with self.assertRaises(StoreBusy):
-            store.snapshot(ANY, ANY)
-        self.assertIsNone(store._try_again_at)
+            store.state(ANY, ANY)
+        self.assertIsNone(store._outage.try_again_at)
 
     def test_a_pool_with_no_connection_at_all_is_down(self):
         store, _ = self.store()
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertNotIsInstance(caught.exception, StoreBusy)
 
     def test_failed_attempts_to_connect_are_down(self):
@@ -227,7 +227,7 @@ class BusyOrDown(unittest.TestCase):
         store._lane.out = 1
         pool.stats["connections_errors"] = 2
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertNotIsInstance(caught.exception, StoreBusy)
 
     def test_attempts_that_failed_before_the_last_connection_was_given_are_old_news(self):
@@ -238,7 +238,7 @@ class BusyOrDown(unittest.TestCase):
         pool.no_connection = psycopg_pool.PoolTimeout("couldn't get a connection")
         store._lane.out = 1
         with self.assertRaises(StoreBusy):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
 
 
 @needs_package
@@ -250,7 +250,7 @@ class Replacing(unittest.TestCase):
         from test_postgres_outage import DeadPool
 
         pool = DeadPool(None, error)
-        return PostgresStore(pool, "t", retry_after_s=60), pool
+        return PostgresStore(pool, name="t", outage_pause_s=60), pool
 
     def test_one_lost_connection_does_not_replace_the_others(self):
         from test_postgres_outage import broken
@@ -282,18 +282,20 @@ class Forked(unittest.TestCase):
 
         pool, returns = DeadPool(), DeadPool()
         pool.close = returns.close = mock.Mock()
-        store = PostgresStore(pool, "t", returns_pool=returns)
+        store = PostgresStore(pool, name="t", returns_connection_pool=returns)
         self.forked_child(store)
         store.close()
         pool.close.assert_not_called()
 
     def test_from_url_pools_closed_in_a_child_are_the_childs_own(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, timeout_s=0.05, retry_after_s=0)
+        store = PostgresStore.from_url(
+            NOBODY_LISTENS, name="default", timeout_s=0.05, outage_pause_s=0
+        )
         parents = (store._lane.pool, store._returns_lane.pool)
         self.addCleanup(lambda: [p.close() for p in parents])
         self.forked_child(store)
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)  # makes the child's pools
+            store.state(ANY, ANY)  # makes the child's pools
         childs = store._lane.pool
         self.assertNotIn(childs, parents)
         store.close()
@@ -301,7 +303,9 @@ class Forked(unittest.TestCase):
         self.assertFalse(any(p.closed for p in parents))
 
     def test_threads_finding_the_fork_together_make_one_set_of_pools(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, timeout_s=0.05, retry_after_s=0)
+        store = PostgresStore.from_url(
+            NOBODY_LISTENS, name="default", timeout_s=0.05, outage_pause_s=0
+        )
         parents = (store._lane.pool, store._returns_lane.pool)
         self.addCleanup(lambda: [p.close() for p in parents])
         made, real = [], store._make_pools
@@ -326,7 +330,7 @@ class Forked(unittest.TestCase):
     @staticmethod
     def call(store):
         with contextlib.suppress(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
 
 
 @needs_package
@@ -334,7 +338,7 @@ class Startup(unittest.TestCase):
     """What from_url's pools send when they connect."""
 
     def kwargs(self, url=NOBODY_LISTENS, **options):
-        store = PostgresStore.from_url(url, timeout_s=0.3, **options)
+        store = PostgresStore.from_url(url, name="default", timeout_s=0.3, **options)
         self.addCleanup(store.close)
         return store._lane.pool.kwargs
 
@@ -377,21 +381,21 @@ class TimeOfItsOwn(unittest.TestCase):
     def test_a_statement_that_waited_for_its_connection_still_gets_its_whole_time(self):
         pool = StuckPool(answer_after=0.3)
         pool.wait_for_connection = 0.35
-        store = PostgresStore(pool, "t", timeout_s=0.4, retry_after_s=60)
+        store = PostgresStore(pool, name="t", timeout_s=0.4, outage_pause_s=60)
         self.assertEqual(store.flush(0), [])
-        self.assertIsNone(store._try_again_at)
+        self.assertIsNone(store._outage.try_again_at)
         self.assertFalse(any(conn.closed for conn in pool.given))
 
     def test_a_connection_cut_while_an_answer_came_never_goes_back_to_the_pool(self):
         pool = StuckPool(answer_after=0.3)
         pool.answer_error = psycopg.errors.UniqueViolation("duplicate key value")
-        store = PostgresStore(pool, "t", timeout_s=0.05, retry_after_s=60)
+        store = PostgresStore(pool, name="t", timeout_s=0.05, outage_pause_s=60)
         self.assertIsNone(store.register("s1", "a", 0, 30, 4))  # the answer that came
         self.assertTrue(pool.given[0].closed)
 
     def test_the_cut_reaches_a_connection_whose_socket_psycopg_no_longer_shows(self):
         pool = StuckPool()
-        store = PostgresStore(pool, "t", timeout_s=0.1, retry_after_s=60)
+        store = PostgresStore(pool, name="t", timeout_s=0.1, outage_pause_s=60)
         real = pool.getconn
 
         def hidden_later(timeout=None):
@@ -405,11 +409,11 @@ class TimeOfItsOwn(unittest.TestCase):
         pool.getconn = hidden_later
         started = time.monotonic()
         with self.assertRaises(StoreUnavailable):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertLess(time.monotonic() - started, 1.0)
 
     def test_the_copy_of_the_socket_is_closed_when_the_call_ends(self):
-        store = PostgresStore(StuckPool(answer_after=0), "t", timeout_s=0.5)
+        store = PostgresStore(StuckPool(answer_after=0), name="t", timeout_s=0.5)
         before = _open_descriptors()
         for _ in range(50):
             store.flush(0)
@@ -427,14 +431,14 @@ class TimeOfItsOwn(unittest.TestCase):
             return real(timeout)
 
         pool.getconn = late
-        store = PostgresStore(pool, "t", timeout_s=0.1, retry_after_s=60)
+        store = PostgresStore(pool, name="t", timeout_s=0.1, outage_pause_s=60)
         with (
             mock.patch.object(conn_module, "_monotonic", clock),
             self.assertRaises(StoreUnavailable) as caught,
         ):
             store.flush(0)
         self.assertNotIsInstance(caught.exception, StoreBusy)
-        self.assertIsNotNone(store._try_again_at)
+        self.assertIsNotNone(store._outage.try_again_at)
         self.assertEqual(pool.calls, 1)
 
     def test_contention_with_no_time_left_is_busy(self):
@@ -442,7 +446,7 @@ class TimeOfItsOwn(unittest.TestCase):
 
         clock = Clock(0.0)
         pool = DeadPool(psycopg.errors.LockNotAvailable("lock timeout"))
-        store = PostgresStore(pool, "t", timeout_s=0.1)
+        store = PostgresStore(pool, name="t", timeout_s=0.1)
 
         def sleep(seconds):
             clock.t += 1.0  # each backoff runs past the call's time
@@ -475,10 +479,10 @@ class GivenPoolAfterFork(unittest.TestCase):
         from test_postgres_outage import DeadPool
 
         pool = DeadPool()
-        store = PostgresStore(pool, "t")
+        store = PostgresStore(pool, name="t")
         store._reset_after_fork()
         with self.assertRaisesRegex(RuntimeError, "fork"):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertEqual(pool.calls, 0)
 
 

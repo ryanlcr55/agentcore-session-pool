@@ -23,7 +23,7 @@ ANY = float("-inf")  # a cutoff that rules nothing out
 # What every store implements. retire() was dropped (2026-12-16): the pool never called it.
 PROTOCOL = {
     "acquire", "register", "renew", "release", "pop_draining", "stopped", "stops_due",
-    "lease_due", "reap", "mark_recreated", "flush", "snapshot",
+    "lease_due", "reap", "mark_recreated", "flush", "state",
     "take_grant", "book_grant", "return_grant", "lead", "resign",
 }  # fmt: skip
 
@@ -49,12 +49,12 @@ class StoreContract:
         return self.store.acquire(owner, now, TTL, idle_cutoff, age_cutoff)
 
     def counts(self, idle_cutoff=ANY, age_cutoff=ANY):
-        st = self.store.snapshot(idle_cutoff, age_cutoff)
+        st = self.store.state(idle_cutoff, age_cutoff)
         return st.free, st.draining, st.leased
 
     def stopping(self):
         """Sessions on their way out: no longer lent, still holding a slot."""
-        return self.store.snapshot(ANY, ANY).stopping
+        return self.store.state(ANY, ANY).stopping
 
     # -- borrowing --------------------------------------------------------
     def test_an_empty_store_lends_nothing(self):
@@ -280,7 +280,7 @@ class StoreContract:
         reaped = self.store.reap(905, 900)
         self.assertEqual(reaped.idle_gone, ["idles out"])
         self.assertEqual(reaped.stops_abandoned, ["never stopped"])
-        self.assertEqual(self.store.snapshot(ANY, ANY).total, 0)
+        self.assertEqual(self.store.state(ANY, ANY).total, 0)
         for i in range(ROOM):
             self.add(f"new{i}", now=906)
         self.assertIsNone(self.store.register("one too many", "a", 906, TTL, ROOM))
@@ -415,7 +415,7 @@ class StoreContract:
                 lease = self.store.register(f"s{i}-{step}", "a", step, TTL, ROOM)
                 if lease is None:
                     continue
-                st = self.store.snapshot(ANY, ANY)
+                st = self.store.state(ANY, ANY)
                 with lock:
                     most[0] = max(most[0], st.total)
                 self.assertEqual(self.store.release(lease, step, retire=True), "retired")
@@ -423,7 +423,7 @@ class StoreContract:
 
         self.run_together(churn, 16)
         self.assertLessEqual(most[0], ROOM)
-        self.assertEqual(self.store.snapshot(ANY, ANY).total, 0)
+        self.assertEqual(self.store.state(ANY, ANY).total, 0)
 
     def test_concurrent_borrowers_never_share_a_session(self):
         for i in range(ROOM):

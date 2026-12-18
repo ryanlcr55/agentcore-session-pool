@@ -1,4 +1,5 @@
-"""Configuration: plain dataclasses, loadable from YAML."""
+"""Configuration: frozen dataclasses, loadable from YAML. To change one, make a new one
+with dataclasses.replace()."""
 
 from __future__ import annotations
 
@@ -7,25 +8,34 @@ import os
 import types
 import typing
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from .errors import ConfigError
+
+__all__ = [
+    "Config",
+    "ConfigError",
+    "KeepWarmConfig",
+    "PoolConfig",
+    "RuntimeConfig",
+    "SessionConfig",
+    "from_dict",
+    "load_config",
+]
 
 
-class ConfigError(ValueError):
-    pass
-
-
-@dataclass
+@dataclass(frozen=True)
 class RuntimeConfig:
     arn: str = ""
     qualifier: str = "DEFAULT"
-    region: str = ""
+    region: str = ""  # empty: the ARN's
 
 
-@dataclass
+@dataclass(frozen=True)
 class PoolConfig:
     capacity: int = 100  # most sessions this pool will ever hold at once
     acquire_timeout_s: float = 2.0
-    on_exhausted: str = "error"  # error | overflow
+    on_exhausted: Literal["error", "overflow"] = "error"
     lease_ttl_s: float = 120.0  # must exceed the longest single request
     # AgentCore starts at most 25 new sessions/s per account, across every endpoint and
     # process. Stay under it; with several processes, divide. None = no limit.
@@ -37,22 +47,22 @@ class PoolConfig:
     housekeeping_interval_s: float = 5.0  # borrowing takes back expired leases this often
 
 
-@dataclass
+@dataclass(frozen=True)
 class SessionConfig:
     idle_timeout_s: float | None = None  # None ("auto") = ask the runtime
     max_lifetime_s: float | None = None
     safety_margin_s: float = 60.0  # don't lend a session this close to idle expiry
     lifetime_margin_s: float = 600.0  # don't lend a session this close to max lifetime
-    on_retire: str = "expire"  # expire | stop
+    on_retire: Literal["expire", "stop"] = "expire"
 
 
-@dataclass
+@dataclass(frozen=True)
 class KeepWarmConfig:
     min_free: int = 0  # 0 = never keep anything alive: no extra cost
     lead_s: float = 60.0  # ping this long before a session would stop being lendable
 
 
-@dataclass
+@dataclass(frozen=True)
 class Config:
     runtime: RuntimeConfig = field(default_factory=RuntimeConfig)
     pool: PoolConfig = field(default_factory=PoolConfig)
@@ -61,13 +71,9 @@ class Config:
 
     def validate(self) -> Config:
         _check_types(self, "")
-        p, s, k = self.pool, self.session, self.keep_warm
+        p, k = self.pool, self.keep_warm
         if p.capacity < 1:
             raise ConfigError("pool.capacity must be >= 1")
-        if p.on_exhausted not in ("error", "overflow"):
-            raise ConfigError("pool.on_exhausted must be 'error' or 'overflow'")
-        if s.on_retire not in ("expire", "stop"):
-            raise ConfigError("session.on_retire must be 'expire' or 'stop'")
         if p.lease_ttl_s <= 0 or p.acquire_timeout_s < 0:
             raise ConfigError("pool.lease_ttl_s must be > 0 and acquire_timeout_s >= 0")
         if p.max_new_sessions_per_s is not None and p.max_new_sessions_per_s <= 0:
@@ -103,12 +109,17 @@ def _type_ok(value: object, hint: Any) -> bool:
         return value is None
     if isinstance(value, bool):  # bool is an int subclass: True is not a capacity
         return hint is bool
+    if origin is Literal:
+        return any(type(value) is type(v) and value == v for v in typing.get_args(hint))
     if hint is float:
         return isinstance(value, int | float)
-    if origin is list:
-        (item,) = typing.get_args(hint)
-        return isinstance(value, list) and all(_type_ok(v, item) for v in value)
     return isinstance(value, hint)
+
+
+def _expected(hint: Any) -> str:
+    if typing.get_origin(hint) is Literal:
+        return "one of " + ", ".join(repr(v) for v in typing.get_args(hint))
+    return str(getattr(hint, "__name__", hint))
 
 
 def _check_types(obj: object, path: str) -> None:
@@ -118,11 +129,9 @@ def _check_types(obj: object, path: str) -> None:
     for f in dataclasses.fields(obj):  # type: ignore[arg-type]
         value, hint, name = getattr(obj, f.name), hints[f.name], f"{path}{f.name}"
         if not _type_ok(value, hint):
-            expected = getattr(hint, "__name__", str(hint))
-            raise ConfigError(f"{name} must be {expected}, not {value!r}")
-        for i, item in enumerate(value if isinstance(value, list) else [value]):
-            if dataclasses.is_dataclass(item):
-                _check_types(item, f"{name}[{i}]." if isinstance(value, list) else f"{name}.")
+            raise ConfigError(f"{name} must be {_expected(hint)}, not {value!r}")
+        if dataclasses.is_dataclass(value):
+            _check_types(value, f"{name}.")
 
 
 def _auto(key: str, v: object) -> float | None:

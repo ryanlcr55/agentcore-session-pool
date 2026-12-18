@@ -53,39 +53,47 @@ from __future__ import annotations
 import functools
 import hashlib
 import math
-import os
 import random
 import secrets
+import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any, Concatenate, ParamSpec, TypeVar
 
-from ..limits import Grant
+from .._fork import reset_in_forked_child
+from ..limits import Grant, first_seq, upcoming
 from ._dynamodb_items import (
-    _BUSY,
-    _BUSY_REASONS,
-    _SERVER_DOWN,
-    _SESSION,
-    AGED,
-    FREE,
-    LEASED,
-    STOPPING,
-    _after,
-    _code,
-    _holds,
-    _Item,
-    _key,
-    _n,
-    _names,
-    _s,
-    _status,
-    _unkey,
+    BUSY_CODES,
+    BUSY_REASONS,
+    SERVER_DOWN,
+    SESSION,
+    STATE_AGED,
+    STATE_FREE,
+    STATE_LEASED,
+    STATE_STOPPING,
+    Item,
+    attribute_names,
+    error_code,
+    holds,
+    http_status,
+    just_after,
+    key_time,
+    number,
+    string,
+    time_key,
 )
-from .base import Lease, PoolState, ReapResult, ReleaseResult, StoreBusy, StoreUnavailable
+from ._pause import OutagePause
+from .base import (
+    PREFIX,
+    Lease,
+    PoolState,
+    ReapResult,
+    ReleaseResult,
+    StoreBusy,
+    StoreUnavailable,
+)
 
-_PREFIX = "agentcore-session-pool"
 INDEX = "by_state"
-_monotonic = time.monotonic  # what "try again in a moment" is timed by
 _sleep = time.sleep
 
 _COUNT, _SCHEDULE, _LEAD = "count", "schedule", "lead"
@@ -97,7 +105,6 @@ _BACKOFF_S = 0.002  # cancels it), waiting up to 2, 4 .. 128 ms between: 254 ms 
 _ANSWERS = frozenset({"None", "ConditionalCheckFailed", "TransactionConflict"})
 _FIRST_PAGE = 8  # a borrow nearly always takes the first one
 _PAGE: int | None = None  # items per page otherwise; None: as many as fit in 1 MB
-_ROUNDING_S = 1e-9  # as limits.Schedule
 # The next slot lies ahead of now by the burst, one interval, and one more interval for
 # every booking still waiting: 60 s of those would be 1,200 processes waiting at 20 a
 # second. A slot further ahead was set by a clock running fast, which would otherwise
@@ -119,11 +126,11 @@ def _guarded(
         try:
             result = method(store, *args, **kwargs)
         except StoreBusy:  # raised here, not by botocore: still an answer, so no pause
-            store._try_again_at = None
+            store._outage.answered()
             raise
         except store._errors as error:
             raise store._failed(error) from error
-        store._try_again_at = None
+        store._outage.answered()
         return result
 
     return call
@@ -136,18 +143,20 @@ class DynamoDBStore:
         self,
         client: Any,
         table: str,
-        name: str = "default",
         *,
-        prefix: str = _PREFIX,
-        retry_after_s: float = 1.0,
+        name: str,
+        prefix: str = PREFIX,
+        outage_pause_s: float = 1.0,
     ) -> None:
         """client: a boto3 DynamoDB client (boto3.client("dynamodb")). Give it short
         timeouts and at most one retry: left to its defaults it waits 60 seconds for an
-        answer. from_table() makes one that gives up quickly.
-        table: made by create_table(), or the Terraform in the README.
+        answer. from_table() makes one that gives up quickly. In a process forked from
+        the one that made it, make the client and the store again: a store given its
+        client cannot.
+        table: made by create_tables(), or the Terraform in the README.
         name: the pool. Processes with the same name on the same table share its
         sessions, so use one name per runtime endpoint.
-        retry_after_s: after DynamoDB could not be reached, fail every call at once for
+        outage_pause_s: after DynamoDB could not be reached, fail every call at once for
         this long, then let one call try again while the rest still fail at once."""
         import botocore.exceptions as errors
 
@@ -156,29 +165,37 @@ class DynamoDBStore:
         self._client = client
         self._table = table
         self._pool = f"{prefix}#{name}"
-        self._retry_after_s = retry_after_s
-        self._try_again_at: float | None = None  # set while DynamoDB is unreachable
-        self._unreachable_because = ""
+        self._outage = OutagePause("dynamodb", outage_pause_s)
         self._errors = (errors.BotoCoreError, errors.ClientError)
         self._unreachable = (errors.ConnectionError, errors.HTTPClientError)
         self._make_client: Callable[[], Any] | None = None
-        self._pid = os.getpid()
+        self._inherited = False  # a client copied from the parent process, not made here
+        self._fork_lock = threading.Lock()
+        reset_in_forked_child(self)
+
+    def _reset_after_fork(self) -> None:
+        """In a forked child: the client is the parent's, its connections the parent's
+        sockets. It is kept, never used or closed here; from_table's store makes a new
+        one on its first call."""
+        self._fork_lock = threading.Lock()
+        self._inherited = True
 
     @classmethod
     def from_table(
         cls,
         table: str,
-        name: str = "default",
         *,
+        name: str,
         region: str | None = None,
         endpoint_url: str | None = None,
         session: Any = None,
         timeout_s: float = 0.5,
         max_connections: int = 100,
-        prefix: str = _PREFIX,
-        retry_after_s: float = 1.0,
+        prefix: str = PREFIX,
+        outage_pause_s: float = 1.0,
     ) -> DynamoDBStore:
-        """A store with a client of its own, e.g. from_table("agentcore-pool", "my-agent").
+        """A store with a client of its own, e.g.
+        from_table("agentcore-pool", name="my-agent").
         timeout_s is for connecting and for each answer. A call that fails is sent once
         more (with botocore 1.45 or later after at most 25 ms; a throttled one after up
         to a second); after that the
@@ -205,17 +222,31 @@ class DynamoDBStore:
                 "dynamodb", region_name=region, endpoint_url=endpoint_url, config=config
             )
 
-        store = cls(make(), table, name, prefix=prefix, retry_after_s=retry_after_s)
+        store = cls(make(), table, name=name, prefix=prefix, outage_pause_s=outage_pause_s)
         store._make_client = make
         return store
 
-    @staticmethod
-    def create_table(client: Any, table: str) -> None:
-        """Make a table the store can use (on-demand capacity) and wait until it is ready:
-        for tests and a quick start. The README has the same table in Terraform."""
+    def create_tables(self) -> None:
+        """Make the store's table (on-demand capacity), if it is not there yet, and wait
+        until it is ready. For deploy time, not for every process at start: it needs
+        dynamodb:CreateTable, which the processes that only borrow should not have. The
+        README has the same table in Terraform. Safe to run again: a table that exists
+        already, or is being made, is left as it is."""
+        if self._inherited:
+            self._own_client()
         strings = ("pool", "sk", "state_at")
-        client.create_table(
-            TableName=table,
+        try:
+            self._create_table(strings)
+        except self._errors as error:
+            if error_code(error) != "ResourceInUseException":  # there already
+                raise
+        self._client.get_waiter("table_exists").wait(
+            TableName=self._table, WaiterConfig={"Delay": 1, "MaxAttempts": 60}
+        )
+
+    def _create_table(self, strings: tuple[str, ...]) -> None:
+        self._client.create_table(
+            TableName=self._table,
             BillingMode="PAY_PER_REQUEST",
             AttributeDefinitions=[{"AttributeName": a, "AttributeType": "S"} for a in strings],
             KeySchema=[
@@ -233,39 +264,47 @@ class DynamoDBStore:
                 }
             ],
         )
-        client.get_waiter("table_exists").wait(
-            TableName=table, WaiterConfig={"Delay": 1, "MaxAttempts": 60}
-        )
 
     def close(self) -> None:
-        """Close the client's connections: for a store made by from_table."""
-        self._client.close()
+        """Close the client's connections: for a store made by from_table. In a forked
+        child that has not made a client of its own, there is nothing to close: the
+        parent's is left alone."""
+        with self._fork_lock:
+            if not self._inherited:
+                self._client.close()
 
     # -- calls and their errors -----------------------------------------
     def _before(self) -> None:
-        if self._make_client is not None and os.getpid() != self._pid:
-            self._pid = os.getpid()  # forked: the parent's connections are not ours
-            self._client = self._make_client()
-        try_again_at = self._try_again_at
-        if try_again_at is not None:  # unreachable when last tried
-            now = _monotonic()
-            if now < try_again_at:
-                raise StoreUnavailable(f"dynamodb, a moment ago: {self._unreachable_because}")
-            # This call finds out. Until it has its answer, the others still fail at once.
-            self._try_again_at = now + self._retry_after_s
+        if self._inherited:
+            self._own_client()
+        self._outage.check()
+
+    def _own_client(self) -> None:
+        if self._make_client is None:
+            raise RuntimeError(
+                "DynamoDBStore: this process was forked after its client was made, and "
+                "would share the parent's connections. Make the client and the store "
+                "after the fork (or use from_table, which does)."
+            )
+        with self._fork_lock:  # one client, however many threads get here
+            if self._inherited:
+                self._client = self._make_client()
+                self._inherited = False
 
     def _failed(self, error: BaseException) -> StoreUnavailable:
-        code = _code(error)
-        if code in _BUSY:  # up, and answering: the pool waits as if it were full
-            self._try_again_at = None
+        code = error_code(error)
+        if code in BUSY_CODES:  # up, and answering: the pool waits as if it were full
+            self._outage.answered()
             return StoreBusy(f"dynamodb: {error}")
-        gone = isinstance(error, self._unreachable) or code in _SERVER_DOWN or _status(error) >= 500
-        self._unreachable_because = str(error)
-        self._try_again_at = _monotonic() + self._retry_after_s if gone else None
+        gone = isinstance(error, self._unreachable) or code in SERVER_DOWN
+        if gone or http_status(error) >= 500:
+            self._outage.down(error)
+        else:
+            self._outage.answered()
         return StoreUnavailable(f"dynamodb: {error}")
 
     def _at(self, sk: str) -> dict[str, Any]:
-        return {"pool": _s(self._pool), "sk": _s(sk)}
+        return {"pool": string(self._pool), "sk": string(sk)}
 
     def _update(
         self,
@@ -282,7 +321,7 @@ class DynamoDBStore:
             "Key": self._at(sk),
             "UpdateExpression": update,
             "ConditionExpression": condition,
-            "ExpressionAttributeNames": _names(update, condition),
+            "ExpressionAttributeNames": attribute_names(update, condition),
         }
         if values:
             request["ExpressionAttributeValues"] = values
@@ -291,7 +330,7 @@ class DynamoDBStore:
         try:
             self._client.update_item(**request)
         except self._errors as error:
-            if _code(error) != "ConditionalCheckFailedException":
+            if error_code(error) != "ConditionalCheckFailedException":
                 raise
             return False, getattr(error, "response", {}).get("Item")
         return True, None
@@ -311,12 +350,12 @@ class DynamoDBStore:
                 self._client.transact_write_items(**request)
                 return True
             except self._errors as error:
-                if _code(error) != "TransactionCanceledException":
+                if error_code(error) != "TransactionCanceledException":
                     raise
                 reasons = {
                     r.get("Code", "None") for r in error.response.get("CancellationReasons", [])
                 }
-                if reasons & _BUSY_REASONS:
+                if reasons & BUSY_REASONS:
                     raise StoreBusy(f"dynamodb: {error}") from error
                 if reasons - _ANSWERS:  # e.g. ValidationError: not "the pool is full"
                     raise
@@ -329,7 +368,9 @@ class DynamoDBStore:
 
     def _complete(self, body: dict[str, Any]) -> dict[str, Any]:
         """A transaction's action with its table and the attribute names it uses."""
-        names = _names(body.get("ConditionExpression", ""), body.get("UpdateExpression", ""))
+        names = attribute_names(
+            body.get("ConditionExpression", ""), body.get("UpdateExpression", "")
+        )
         return {**body, "TableName": self._table} | (
             {"ExpressionAttributeNames": names} if names else {}
         )
@@ -342,7 +383,7 @@ class DynamoDBStore:
         *,
         newest_first: bool = False,
         page: int | None = None,
-    ) -> Iterator[_Item]:
+    ) -> Iterator[Item]:
         """Sessions in that state whose time is in [low, high], in order of that time."""
         condition = "#p = :p AND #sa BETWEEN :low AND :high"
         request: dict[str, Any] = {
@@ -350,11 +391,11 @@ class DynamoDBStore:
             "IndexName": INDEX,
             "ConsistentRead": True,
             "KeyConditionExpression": condition,
-            "ExpressionAttributeNames": _names(condition),
+            "ExpressionAttributeNames": attribute_names(condition),
             "ExpressionAttributeValues": {
-                ":p": _s(self._pool),
-                ":low": _s(state + _key(low)),
-                ":high": _s(state + _key(high)),
+                ":p": string(self._pool),
+                ":low": string(state + time_key(low)),
+                ":high": string(state + time_key(high)),
             },
             "ScanIndexForward": not newest_first,
         }
@@ -363,51 +404,55 @@ class DynamoDBStore:
         while True:
             answer = self._client.query(**request)
             for raw in answer.get("Items", []):
-                yield _Item.of(raw)
+                yield Item.of(raw)
             if "LastEvaluatedKey" not in answer:
                 return
             request["ExclusiveStartKey"] = answer["LastEvaluatedKey"]
 
     # -- changes to one session -----------------------------------------
     def _shift(
-        self, item: _Item, state_at: str, used: float | None = None, *, age: bool = False
+        self, item: Item, state_at: str, used: float | None = None, *, age: bool = False
     ) -> bool:
         """Move a session to another state, if it is still as read (and, with age, still
         of the age read). Leaving a lease also drops its doom."""
         update = "SET #sa = :to" + (", #u = :used" if used is not None else "") + " REMOVE #d"
         condition = "#sa = :seen AND #t = :tok" + (" AND #c = :created" if age else "")
-        values = {":to": _s(state_at), ":seen": _s(item.state_at), ":tok": {"N": item.token}}
+        values = {
+            ":to": string(state_at),
+            ":seen": string(item.state_at),
+            ":tok": {"N": item.token},
+        }
         if used is not None:
-            values[":used"] = _n(used)
+            values[":used"] = number(used)
         if age:
             values[":created"] = {"N": item.created}
-        return self._update(_SESSION + item.session_id, update, condition, values)[0]
+        return self._update(SESSION + item.session_id, update, condition, values)[0]
 
-    def _lease(self, item: _Item, owner: str, expires: float) -> Lease | None:
+    def _lease(self, item: Item, owner: str, expires: float) -> Lease | None:
         token = secrets.randbits(63)
         done, _ = self._update(
-            _SESSION + item.session_id,
+            SESSION + item.session_id,
             "SET #sa = :to, #t = :new, #o = :owner",
             "#sa = :seen AND #t = :tok AND #c = :created",
             {
-                ":to": _s(LEASED + _key(expires)),
-                ":new": _n(token),
-                ":owner": _s(owner),
-                ":seen": _s(item.state_at),
+                ":to": string(STATE_LEASED + time_key(expires)),
+                ":new": number(token),
+                ":owner": string(owner),
+                ":seen": string(item.state_at),
                 ":tok": {"N": item.token},
                 ":created": {"N": item.created},
             },
         )
         return Lease(item.session_id, token, owner, expires, True) if done else None
 
-    def _forget(self, item: _Item) -> bool:
+    def _forget(self, item: Item) -> bool:
         """Delete a session that is still as read, and free its slot."""
         delete = {
             "Delete": {
-                "Key": self._at(_SESSION + item.session_id),
+                "Key": self._at(SESSION + item.session_id),
                 "ConditionExpression": "#sa = :seen AND #t = :tok",
                 "ExpressionAttributeValues": {
-                    ":seen": _s(item.state_at),
+                    ":seen": string(item.state_at),
                     ":tok": {"N": item.token},
                 },
             }
@@ -421,7 +466,7 @@ class DynamoDBStore:
                 # if_not_exists: a stop reported before any session was registered must
                 # be refused by its own condition, not by a count that is not there yet
                 "UpdateExpression": "SET #h = if_not_exists(#h, :zero) - :one",
-                "ExpressionAttributeValues": {":zero": _n(0), ":one": _n(1)},
+                "ExpressionAttributeValues": {":zero": number(0), ":one": number(1)},
             }
         }
 
@@ -433,9 +478,11 @@ class DynamoDBStore:
         expires, losses = now + lease_ttl_s, 0
         for _ in range(_ROUNDS):
             lost = False
-            for item in self._query(FREE, _after(idle_cutoff), newest_first=True, page=_FIRST_PAGE):
+            for item in self._query(
+                STATE_FREE, just_after(idle_cutoff), newest_first=True, page=_FIRST_PAGE
+            ):
                 if float(item.created) <= age_cutoff:  # too old to lend: pop_draining takes it
-                    self._shift(item, AGED + item.state_at[1:], age=True)
+                    self._shift(item, STATE_AGED + item.state_at[1:], age=True)
                     continue
                 lease = self._lease(item, owner, expires)
                 if lease is not None:
@@ -461,12 +508,12 @@ class DynamoDBStore:
         self, session_id: str, owner: str, now: float, expires: float, capacity: int, token: int
     ) -> Lease | None:
         item = {
-            **self._at(_SESSION + session_id),
-            "state_at": _s(LEASED + _key(expires)),
-            "created": _n(now),
-            "used": _n(now),
-            "tok": _n(token),
-            "owner": _s(owner),
+            **self._at(SESSION + session_id),
+            "state_at": string(STATE_LEASED + time_key(expires)),
+            "created": number(now),
+            "used": number(now),
+            "tok": number(token),
+            "owner": string(owner),
         }
         put = {"Put": {"Item": item, "ConditionExpression": "attribute_not_exists(#sk)"}}
         count = {
@@ -475,9 +522,9 @@ class DynamoDBStore:
                 "UpdateExpression": "SET #h = if_not_exists(#h, :zero) + :one",
                 "ConditionExpression": "attribute_not_exists(#h) OR #h < :capacity",
                 "ExpressionAttributeValues": {
-                    ":zero": _n(0),
-                    ":one": _n(1),
-                    ":capacity": _n(capacity),
+                    ":zero": number(0),
+                    ":one": number(1),
+                    ":capacity": number(capacity),
                 },
             }
         }
@@ -493,52 +540,52 @@ class DynamoDBStore:
     @_guarded
     def renew(self, lease: Lease, now: float, lease_ttl_s: float) -> bool:
         return self._update(
-            _SESSION + lease.session_id,
+            SESSION + lease.session_id,
             "SET #sa = :to",
             "#t = :tok AND begins_with(#sa, :lent)",
             {
-                ":to": _s(LEASED + _key(now + lease_ttl_s)),
-                ":tok": _n(lease.token),
-                ":lent": _s(LEASED),
+                ":to": string(STATE_LEASED + time_key(now + lease_ttl_s)),
+                ":tok": number(lease.token),
+                ":lent": string(STATE_LEASED),
             },
         )[0]
 
     @_guarded
     def release(self, lease: Lease, now: float, retire: bool = False) -> ReleaseResult:
-        sk, held = _SESSION + lease.session_id, "#t = :tok AND begins_with(#sa, :lent)"
-        values = {":tok": _n(lease.token), ":lent": _s(LEASED), ":now": _n(now)}
+        sk, held = SESSION + lease.session_id, "#t = :tok AND begins_with(#sa, :lent)"
+        values = {":tok": number(lease.token), ":lent": string(STATE_LEASED), ":now": number(now)}
         if not retire:
             freed, was = self._update(
                 sk,
                 "SET #sa = :to, #u = :now",
                 held + " AND attribute_not_exists(#d)",
-                {**values, ":to": _s(FREE + _key(now))},
+                {**values, ":to": string(STATE_FREE + time_key(now))},
                 old=True,
             )
             if freed:
                 return "freed"
-            if was is None or not _holds(was, lease):
+            if was is None or not holds(was, lease):
                 return "stale"
             # Doomed by a flush: retire it.
         retired, _ = self._update(
             sk,
             "SET #sa = :to, #u = :now REMOVE #d",  # in use until now, as far as we know
             held,
-            {**values, ":to": _s(STOPPING + _key(now))},
+            {**values, ":to": string(STATE_STOPPING + time_key(now))},
         )
         return "retired" if retired else "stale"
 
     @_guarded
     def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:
         for _ in range(_ROUNDS):
-            item = next(self._query(AGED, page=1), None)
+            item = next(self._query(STATE_AGED, page=1), None)
             if item is None:
-                item = next(self._query(FREE, page=1), None)  # the least recently used
+                item = next(self._query(STATE_FREE, page=1), None)  # the least recently used
                 if item is None:
                     return None
-                if _unkey(item.state_at[1:]) > idle_cutoff and float(item.created) > age_cutoff:
+                if key_time(item.state_at[1:]) > idle_cutoff and float(item.created) > age_cutoff:
                     return None  # lendable. One too old may lie above it: a borrow finds it
-            if self._shift(item, STOPPING + _key(now), age=True):
+            if self._shift(item, STATE_STOPPING + time_key(now), age=True):
                 return item.session_id
         return None
 
@@ -546,17 +593,19 @@ class DynamoDBStore:
     def stopped(self, session_id: str) -> None:
         delete = {
             "Delete": {
-                "Key": self._at(_SESSION + session_id),
+                "Key": self._at(SESSION + session_id),
                 "ConditionExpression": "begins_with(#sa, :stopping)",
-                "ExpressionAttributeValues": {":stopping": _s(STOPPING)},
+                "ExpressionAttributeValues": {":stopping": string(STATE_STOPPING)},
             }
         }
         self._transact([delete, self._count_less()])
 
     @_guarded
     def stops_due(self, now: float, retry_after_s: float) -> list[str]:
-        due = self._query(STOPPING, high=now - retry_after_s)
-        return [item.session_id for item in due if self._shift(item, STOPPING + _key(now))]
+        due = self._query(STATE_STOPPING, high=now - retry_after_s)
+        return [
+            item.session_id for item in due if self._shift(item, STATE_STOPPING + time_key(now))
+        ]
 
     @_guarded
     def lease_due(
@@ -569,9 +618,11 @@ class DynamoDBStore:
         due_cutoff: float,
         keep: int,
     ) -> list[Lease]:
-        newest: list[_Item] = []
+        newest: list[Item] = []
         if keep > 0:
-            for item in self._query(FREE, _after(idle_cutoff), newest_first=True, page=keep * 2):
+            for item in self._query(
+                STATE_FREE, just_after(idle_cutoff), newest_first=True, page=keep * 2
+            ):
                 if float(item.created) > age_cutoff:
                     newest.append(item)
                     if len(newest) >= keep:
@@ -584,22 +635,22 @@ class DynamoDBStore:
     def reap(self, now: float, idle_timeout_s: float) -> ReapResult:
         out, idle_since, busy = ReapResult(), now - idle_timeout_s, []
 
-        def forget(item: _Item) -> bool:  # one that keeps colliding waits for the next pass
+        def forget(item: Item) -> bool:  # one that keeps colliding waits for the next pass
             try:
                 return self._forget(item)
             except StoreBusy as error:
                 busy.append(error)
                 return False
 
-        for item in self._query(STOPPING):
+        for item in self._query(STATE_STOPPING):
             if float(item.used) <= idle_since and forget(item):
                 out.stops_abandoned.append(item.session_id)
-        for state in (FREE, AGED):
+        for state in (STATE_FREE, STATE_AGED):
             for item in self._query(state, high=idle_since):
                 if forget(item):
                     out.idle_gone.append(item.session_id)
-        for item in self._query(LEASED, high=now):
-            if self._shift(item, STOPPING + _key(now), used=now):
+        for item in self._query(STATE_LEASED, high=now):
+            if self._shift(item, STATE_STOPPING + time_key(now), used=now):
                 out.expired_leases.append(item.session_id)
         if busy and not (out.stops_abandoned or out.idle_gone or out.expired_leases):
             raise busy[-1]  # nothing done at all: the pool hears it is busy
@@ -608,36 +659,40 @@ class DynamoDBStore:
     @_guarded
     def mark_recreated(self, session_id: str, now: float) -> None:
         self._update(
-            _SESSION + session_id, "SET #c = :now", "attribute_exists(#sk)", {":now": _n(now)}
+            SESSION + session_id, "SET #c = :now", "attribute_exists(#sk)", {":now": number(now)}
         )
 
     @_guarded
     def flush(self, now: float) -> list[str]:
         out = [
             item.session_id
-            for state in (FREE, AGED)
+            for state in (STATE_FREE, STATE_AGED)
             for item in self._query(state)
-            if self._shift(item, STOPPING + _key(now))
+            if self._shift(item, STATE_STOPPING + time_key(now))
         ]
-        return out + [item.session_id for item in self._query(LEASED) if self._doom(item, now)]
+        return out + [
+            item.session_id for item in self._query(STATE_LEASED) if self._doom(item, now)
+        ]
 
-    def _doom(self, item: _Item, now: float) -> bool:
+    def _doom(self, item: Item, now: float) -> bool:
         """Retire a lent session when it comes back. If it came back meanwhile, retire it
         now (True: the caller stops it); if it was lent out again, doom that lease."""
         for _ in range(_ROUNDS):
             doomed, was = self._update(
-                _SESSION + item.session_id,
+                SESSION + item.session_id,
                 "SET #d = :yes",
                 "#t = :tok AND begins_with(#sa, :lent)",
-                {":yes": {"BOOL": True}, ":tok": {"N": item.token}, ":lent": _s(LEASED)},
+                {":yes": {"BOOL": True}, ":tok": {"N": item.token}, ":lent": string(STATE_LEASED)},
                 old=True,
             )
             if doomed or was is None:
                 return False  # doomed, or gone
-            item = _Item.of(was)
-            if item.state_at[0] in (FREE, AGED) and self._shift(item, STOPPING + _key(now)):
+            item = Item.of(was)
+            if item.state_at[0] in (STATE_FREE, STATE_AGED) and self._shift(
+                item, STATE_STOPPING + time_key(now)
+            ):
                 return True
-            if item.state_at[0] == STOPPING:
+            if item.state_at[0] == STATE_STOPPING:
                 return False
         return False
 
@@ -655,25 +710,19 @@ class DynamoDBStore:
             kept = self._client.get_item(
                 TableName=self._table, Key=self._at(_SCHEDULE), ConsistentRead=True
             ).get("Item", {})
-            upcoming = float(kept["next"]["N"]) if "next" in kept else -math.inf
-            if upcoming > now + tolerance_s + interval_s + _AHEAD_S:
-                upcoming = now  # written by a clock far ahead of this one: see _AHEAD_S
-            slot = max(upcoming, now)
-            wait = slot - tolerance_s - now
-            if wait <= _ROUNDING_S:
-                wait = 0.0
-            elif not book:
+            next_slot = float(kept["next"]["N"]) if "next" in kept else -math.inf
+            if next_slot > now + tolerance_s + interval_s + _AHEAD_S:
+                next_slot = now  # written by a clock far ahead of this one: see _AHEAD_S
+            slot, wait = upcoming(next_slot, now, tolerance_s)
+            if wait and not book:
                 return None
-            # A schedule's count starts at the time in microseconds, not at zero: one
-            # made again after the table lost its items starts above every number the old
-            # one gave out, so a grant from before cannot pass for one of its own.
-            seq = int(kept["seq"]["N"]) if "seq" in kept else time.time_ns() // 1000
+            seq = int(kept["seq"]["N"]) if "seq" in kept else first_seq()
             changed, _ = self._update(
                 _SCHEDULE,
                 "SET #nx = :next, #sq = :new",
                 "#sq = :seq" if "seq" in kept else "attribute_not_exists(#sq)",
-                {":next": _n(slot + interval_s), ":new": _n(seq + 1)}
-                | ({":seq": _n(seq)} if "seq" in kept else {}),
+                {":next": number(slot + interval_s), ":new": number(seq + 1)}
+                | ({":seq": number(seq)} if "seq" in kept else {}),
             )
             if changed:
                 return Grant(wait, slot, seq + 1)
@@ -686,33 +735,38 @@ class DynamoDBStore:
             _SCHEDULE,
             "SET #nx = :slot, #sq = :new",
             "#sq = :seq",
-            {":slot": _n(grant.slot), ":seq": _n(grant.seq), ":new": _n(grant.seq + 1)},
+            {":slot": number(grant.slot), ":seq": number(grant.seq), ":new": number(grant.seq + 1)},
         )
 
     @_guarded
-    def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
+    def state(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
         condition, wanted = "#p = :p AND begins_with(#sk, :s)", "#sa, #c"
         request: dict[str, Any] = {
             "TableName": self._table,
             "ConsistentRead": True,
             "KeyConditionExpression": condition,
             "ProjectionExpression": wanted,
-            "ExpressionAttributeNames": _names(condition, wanted),
-            "ExpressionAttributeValues": {":p": _s(self._pool), ":s": _s(_SESSION)},
+            "ExpressionAttributeNames": attribute_names(condition, wanted),
+            "ExpressionAttributeValues": {":p": string(self._pool), ":s": string(SESSION)},
         } | ({"Limit": _PAGE} if _PAGE else {})
-        counts = {FREE: 0, AGED: 0, LEASED: 0, STOPPING: 0}
+        counts = {STATE_FREE: 0, STATE_AGED: 0, STATE_LEASED: 0, STATE_STOPPING: 0}
         while True:
             answer = self._client.query(**request)
             for raw in answer.get("Items", []):
                 state_at = raw["state_at"]["S"]
                 state = state_at[0]
-                if state == FREE and not (
-                    _unkey(state_at[1:]) > idle_cutoff and float(raw["created"]["N"]) > age_cutoff
+                if state == STATE_FREE and not (
+                    key_time(state_at[1:]) > idle_cutoff and float(raw["created"]["N"]) > age_cutoff
                 ):
-                    state = AGED  # draining
+                    state = STATE_AGED  # draining
                 counts[state] += 1
             if "LastEvaluatedKey" not in answer:
-                return PoolState(counts[FREE], counts[AGED], counts[LEASED], counts[STOPPING])
+                return PoolState(
+                    counts[STATE_FREE],
+                    counts[STATE_AGED],
+                    counts[STATE_LEASED],
+                    counts[STATE_STOPPING],
+                )
             request["ExclusiveStartKey"] = answer["LastEvaluatedKey"]
 
     @_guarded
@@ -721,9 +775,9 @@ class DynamoDBStore:
             _LEAD,
             "SET #ld = :holder, #le = :ends",
             "attribute_not_exists(#ld) OR #ld = :holder OR #le <= :now",
-            {":holder": _s(holder), ":ends": _n(now + ttl_s), ":now": _n(now)},
+            {":holder": string(holder), ":ends": number(now + ttl_s), ":now": number(now)},
         )[0]
 
     @_guarded
     def resign(self, holder: str) -> None:
-        self._update(_LEAD, "REMOVE #ld, #le", "#ld = :holder", {":holder": _s(holder)})
+        self._update(_LEAD, "REMOVE #ld, #le", "#ld = :holder", {":holder": string(holder)})

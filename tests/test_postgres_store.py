@@ -53,7 +53,7 @@ _made = []
 
 def setUpModule():
     if psycopg and URL:
-        store = PostgresStore.from_url(URL, schema=SCHEMA)
+        store = PostgresStore.from_url(URL, name="default", schema=SCHEMA)
         try:
             store.create_tables()
         finally:
@@ -78,7 +78,7 @@ class OnPostgres:
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
         self.names.add(name)
-        store = PostgresStore.from_url(URL, name, **{"schema": SCHEMA, **options})
+        store = PostgresStore.from_url(URL, name=name, **{"schema": SCHEMA, **options})
         self.stores.append(store)
         return store
 
@@ -136,14 +136,14 @@ class Times(OnPostgres, unittest.TestCase):
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T)
         self.assertIsNone(store.acquire("b", self.T + 1, TTL, self.T, ANY))
         just_before = math.nextafter(self.T, 0)
-        self.assertEqual(store.snapshot(just_before, ANY).free, 1)
+        self.assertEqual(store.state(just_before, ANY).free, 1)
         self.assertIsNotNone(store.acquire("b", self.T + 1, TTL, just_before, ANY))
 
     def test_the_age_cutoff_is_exact(self):
         store = self.new_store()
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T + 1)
-        self.assertEqual(store.snapshot(ANY, self.T).free, 0)
-        self.assertEqual(store.snapshot(ANY, math.nextafter(self.T, 0)).free, 1)
+        self.assertEqual(store.state(ANY, self.T).free, 0)
+        self.assertEqual(store.state(ANY, math.nextafter(self.T, 0)).free, 1)
 
     def test_a_session_idles_out_at_its_time_and_not_before(self):
         store = self.new_store()
@@ -161,8 +161,8 @@ class Times(OnPostgres, unittest.TestCase):
     def test_infinite_cutoffs_rule_nothing_out(self):
         store = self.new_store()
         store.release(store.register("s1", "a", self.T, TTL, 4), self.T)
-        self.assertEqual(store.snapshot(-math.inf, -math.inf).free, 1)
-        self.assertEqual(store.snapshot(math.inf, -math.inf).draining, 1)
+        self.assertEqual(store.state(-math.inf, -math.inf).free, 1)
+        self.assertEqual(store.state(math.inf, -math.inf).draining, 1)
 
 
 @needs_server
@@ -207,7 +207,7 @@ class SentTwice(OnPostgres, unittest.TestCase):
         first = store._register("s1", "a", 5.0, 5.0 + TTL, 4, token=77)
         again = store._register("s1", "a", 5.0, 5.0 + TTL, 4, token=77)
         self.assertEqual(again, first)
-        self.assertEqual(store.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(store.state(ANY, ANY).leased, 1)
         self.assertEqual(self.held(store), 1)
         self.assertEqual(store.release(again, 6.0), "freed")
 
@@ -275,7 +275,7 @@ class SentAgain(OnPostgres, unittest.TestCase):
         self.lose()
         lease = store.acquire("b", 3, TTL, ANY, ANY)
         self.assertEqual(lease.session_id, "s2")
-        self.assertEqual(store.snapshot(ANY, ANY), PoolState(1, 0, 1, 0))
+        self.assertEqual(store.state(ANY, ANY), PoolState(1, 0, 1, 0))
         self.assertEqual(store.release(lease, 4), "freed")
 
     def test_a_borrow_that_set_one_aside_sets_aside_no_more(self):
@@ -284,7 +284,7 @@ class SentAgain(OnPostgres, unittest.TestCase):
         store.release(store.register("old2", "a", 0, TTL, 4), 2)
         self.lose()
         self.assertIsNone(store.acquire("b", 3, TTL, ANY, 10.0))  # both too old
-        self.assertEqual(store.snapshot(ANY, 10.0).draining, 2)
+        self.assertEqual(store.state(ANY, 10.0).draining, 2)
 
     def test_a_return(self):
         for retire, answer in [(False, "freed"), (True, "retired")]:
@@ -309,7 +309,7 @@ class SentAgain(OnPostgres, unittest.TestCase):
         self.lose()
         leases = store.lease_due("k", 10, TTL, ANY, ANY, 10, 2)
         self.assertEqual(sorted(lease.session_id for lease in leases), ["s1", "s2"])
-        self.assertEqual(store.snapshot(ANY, ANY), PoolState(1, 0, 2, 0))
+        self.assertEqual(store.state(ANY, ANY), PoolState(1, 0, 2, 0))
         for lease in leases:
             self.assertEqual(store.release(lease, 11), "freed")
 
@@ -319,7 +319,7 @@ class SentAgain(OnPostgres, unittest.TestCase):
         store.release(store.register("s2", "a", 0, TTL, 4), 2)
         self.lose()
         self.assertEqual(store.pop_draining(3, ANY, 10.0), "s1")
-        self.assertEqual(store.snapshot(ANY, 10.0), PoolState(0, 1, 0, 1))
+        self.assertEqual(store.state(ANY, 10.0), PoolState(0, 1, 0, 1))
 
     def test_stops_due(self):
         store = self.store()
@@ -368,7 +368,7 @@ class Tables(OnPostgres, unittest.TestCase):
     def test_create_tables_may_run_again_and_in_many_processes_at_once(self):
         schema = f"pool_test_{uuid.uuid4().hex[:12]}"
         self.addCleanup(self.sql, f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-        stores = [PostgresStore.from_url(URL, schema=schema) for _ in range(4)]
+        stores = [PostgresStore.from_url(URL, name="default", schema=schema) for _ in range(4)]
         self.stores += stores
         self.assertIsNone(stores[0].schema_version())  # nothing there yet
         errors = []
@@ -393,15 +393,15 @@ class Tables(OnPostgres, unittest.TestCase):
         store = self.new_store(schema="pool_test_never_made")
         for _ in range(2):
             with self.assertRaises(StoreUnavailable) as caught:
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertNotIsInstance(caught.exception, StoreBusy)
-        self.assertIsNone(store._try_again_at)  # it answered: nothing to wait out
+        self.assertIsNone(store._outage.try_again_at)  # it answered: nothing to wait out
         self.assertIsNone(store.schema_version())
 
     def test_a_schema_that_is_not_a_plain_name_is_refused(self):
         for bad in ['x"; DROP TABLE y; --', "1abc", "a-b", "", "a" * 64]:
             with self.assertRaises(ValueError):
-                PostgresStore(None, schema=bad)
+                PostgresStore(None, name="default", schema=bad)
 
     def test_the_borrow_reads_an_index(self):
         store = self.new_store("agent")
@@ -422,13 +422,13 @@ class OnePoolPerName(OnPostgres, unittest.TestCase):
         here.release(here.register("s1", "a", 0, TTL, 4), 1)
         self.assertEqual(there.acquire("b", 2, TTL, ANY, ANY).session_id, "s1")
         self.assertIsNone(here.acquire("a", 3, TTL, ANY, ANY))
-        self.assertEqual(here.snapshot(ANY, ANY).leased, 1)
+        self.assertEqual(here.state(ANY, ANY).leased, 1)
 
     def test_pools_with_different_names_do_not_mix(self):
         one, other = self.new_store("one"), self.new_store("other")
         one.release(one.register("s1", "a", 0, TTL, 1), 1)
         self.assertIsNone(other.acquire("b", 2, TTL, ANY, ANY))
-        self.assertEqual(other.snapshot(ANY, ANY).total, 0)
+        self.assertEqual(other.state(ANY, ANY).total, 0)
         self.assertIsNotNone(other.register("s1", "b", 2, TTL, 1))  # its own capacity, ids
         self.assertIsNotNone(one.take_grant(0, 60.0, 0.0))
         self.assertIsNotNone(other.take_grant(0, 60.0, 0.0))  # and its own schedule
@@ -448,7 +448,21 @@ class OnePoolPerName(OnPostgres, unittest.TestCase):
         for i in range(40):  # more than one look's worth, all more recently used
             store.release(store.register(f"old{i}", "a", 0, TTL, 99), 101 + i)
         self.assertEqual(store.acquire("b", 200, TTL, ANY, 50).session_id, "young")
-        self.assertEqual(store.snapshot(ANY, 50).draining, 40)
+        self.assertEqual(store.state(ANY, 50).draining, 40)
+
+    def test_sessions_too_old_to_lend_cost_a_borrow_no_extra_round_trip(self):
+        store = self.new_store()
+        store.release(store.register("young", "a", 100, TTL, 99), 100)
+        for i in range(40):  # all more recently used than the one to lend
+            store.release(store.register(f"old{i}", "a", 0, TTL, 99), 101 + i)
+        statements = []
+        run = store._run
+        store._run = lambda method, **params: statements.append(method) or run(method, **params)
+        self.assertEqual(store.acquire("b", 200, TTL, ANY, 50).session_id, "young")
+        self.assertEqual(statements, ["acquire"])
+        self.assertEqual(store.state(ANY, 50).draining, 40)
+        self.assertIsNone(store.acquire("c", 200, TTL, ANY, 50))  # all set aside already
+        self.assertEqual(store.pop_draining(200, ANY, 50), "old0")  # the least recently used
 
 
 @needs_server
@@ -486,7 +500,7 @@ class Connections(OnPostgres, unittest.TestCase):
         def call():
             try:
                 for _ in range(20):
-                    store.snapshot(ANY, ANY)
+                    store.state(ANY, ANY)
             except Exception as error:
                 errors.append(error)
 
@@ -501,15 +515,15 @@ class Connections(OnPostgres, unittest.TestCase):
         store = self.new_store(max_connections=1, timeout_s=0.05)
         connections = store._lane
         with connections.connection(5), self.assertRaises(StoreBusy):
-            store.snapshot(ANY, ANY)
-        store.snapshot(ANY, ANY)  # at once, not after retry_after_s
+            store.state(ANY, ANY)
+        store.state(ANY, ANY)  # at once, not after retry_after_s
 
     def test_a_return_does_not_queue_behind_borrows(self):
         store = self.new_store(max_connections=2, timeout_s=0.05)
         lease = store.register("s-1", "me", 1000.0, 60.0, 10)
         with store._lane.connection(5), store._lane.connection(5):
             with self.assertRaises(StoreBusy):
-                store.snapshot(ANY, ANY)
+                store.state(ANY, ANY)
             self.assertEqual(store.release(lease, 1001.0), "freed")
             store.stopped("s-2")
 
@@ -525,7 +539,7 @@ class Connections(OnPostgres, unittest.TestCase):
         )
         self.addCleanup(pool.close)
         self.names.add("given")
-        store = PostgresStore(pool, "given", schema=SCHEMA)
+        store = PostgresStore(pool, name="given", schema=SCHEMA)
         lease = store.register("s-1", "me", 1000.0, 60.0, 10)
         self.assertEqual(store.release(lease, 1001.0), "freed")
 
@@ -538,30 +552,30 @@ class Connections(OnPostgres, unittest.TestCase):
         self.assertEqual(timeouts, ("400ms", "80ms"))
 
     def test_a_slow_statement_is_cut_off(self):
-        store = self.new_store(timeout_s=0.2, retry_after_s=60)
+        store = self.new_store(timeout_s=0.2, outage_pause_s=60)
         with store._lane.connection(5) as conn, self.assertRaises(psycopg.errors.QueryCanceled):
             conn.execute("SELECT pg_sleep(2)")
 
     def test_a_statement_the_server_never_answers_is_cut_at_the_deadline(self):
         # No server-side timeout here, as behind RDS Proxy: only the store's deadline.
-        store = self.new_store(timeout_s=0.2, retry_after_s=60, server_timeouts=False)
-        store._sql["snapshot"] = "SELECT pg_sleep(5)"
+        store = self.new_store(timeout_s=0.2, outage_pause_s=60, server_timeouts=False)
+        store._sql["state"] = "SELECT pg_sleep(5)"
         started = time.monotonic()
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertLess(time.monotonic() - started, 0.2 + postgres_store._SLACK_S + 0.2)
         self.assertNotIsInstance(caught.exception, StoreBusy)
-        store._try_again_at = None
+        store._outage.try_again_at = None
         self.assertEqual(store.lead("k", 0, 30.0), True)  # its pool goes on
 
     def test_postgres_down_turns_callers_away_for_a_moment(self):
-        store = PostgresStore.from_url(NOBODY_LISTENS, "nobody", timeout_s=0.05)
+        store = PostgresStore.from_url(NOBODY_LISTENS, name="nobody", timeout_s=0.05)
         self.addCleanup(store.close)
         with self.assertRaises(StoreUnavailable) as caught:
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
         self.assertNotIsInstance(caught.exception, StoreBusy)
         with self.assertRaisesRegex(StoreUnavailable, "a moment ago"):
-            store.snapshot(ANY, ANY)
+            store.state(ANY, ANY)
 
 
 class Unplugged:
@@ -590,7 +604,7 @@ class AfterAnOutage(OnPostgres, unittest.TestCase):
         self.addCleanup(inner.close)
         pool_of_connections = Unplugged(inner)
         self.names.add("p")
-        store = PostgresStore(pool_of_connections, "p", schema=SCHEMA, retry_after_s=0.05)
+        store = PostgresStore(pool_of_connections, name="p", schema=SCHEMA, outage_pause_s=0.05)
         pool, _, runtime = make(capacity=10, clock=REAL_TIME, store=store)
         leases = [pool.acquire() for _ in range(9)]
         pool_of_connections.down = True
@@ -646,7 +660,7 @@ class ManyProcesses(OnPostgres, unittest.TestCase):
         results = self.together("borrow", "agent", 300)
         self.assertEqual([(r["shared"], r["stale"]) for r in results], [(0, 0)] * 4)
         self.assertTrue(all(r["borrowed"] > 0 for r in results), results)
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (3, 0, 0))
 
     def test_processes_together_stay_within_capacity(self):
@@ -654,7 +668,7 @@ class ManyProcesses(OnPostgres, unittest.TestCase):
         self.assertTrue(all(r["won"] > 0 for r in results), results)
         self.assertLessEqual(max(r["most"] for r in results), 3)
         [(held,)] = self.sql(f'SELECT held FROM "{SCHEMA}".pools WHERE pool = %s', "agent")
-        self.assertEqual((held, self.new_store("agent").snapshot(ANY, ANY).total), (0, 0))
+        self.assertEqual((held, self.new_store("agent").state(ANY, ANY).total), (0, 0))
 
     def test_processes_keep_one_rate_of_new_sessions_between_them(self):
         every, at_once, seconds = 0.05, 5, 1.0
@@ -669,7 +683,7 @@ class ManyProcesses(OnPostgres, unittest.TestCase):
         results = self.together("keep", "agent", 1.5, 5)
         self.assertEqual(sum(r["prewarmed"] for r in results), 5, results)
         self.assertTrue(all(r["stopped"] for r in results), results)
-        self.assertEqual(self.new_store("agent").snapshot(ANY, ANY).free, 5)
+        self.assertEqual(self.new_store("agent").state(ANY, ANY).free, 5)
         rows = self.sql(f'SELECT leader FROM "{SCHEMA}".pools WHERE pool = %s', "agent")
         self.assertEqual(rows, [(None,)])  # the last to lead handed the lead over
 
@@ -685,7 +699,7 @@ class ManyProcesses(OnPostgres, unittest.TestCase):
             pool.housekeep()
             time.sleep(0.05)
         self.assertEqual(runtime.stopped, [dead["session"]])
-        state = store.snapshot(ANY, ANY)
+        state = store.state(ANY, ANY)
         self.assertEqual((state.free, state.leased, state.stopping), (1, 0, 0))
         late = Lease(dead["session"], dead["token"], "gone", 0.0, False)
         self.assertEqual(store.release(late, time.time()), "stale")

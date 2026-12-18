@@ -18,23 +18,27 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from types import TracebackType
 
 from ._aio import in_thread
 from ._fork import reset_in_forked_child
+from ._throttle import Throttled
 from .background import Background
+from .borrow import Borrowed, SessionContext
 from .config import Config
+from .errors import PoolExhausted
 from .limits import Grant, limiter
 from .metrics import Stats
 from .runtime import RuntimeClient
 from .stores import Lease, MemoryStore, PoolState, SessionStore, StoreBusy, StoreUnavailable
+
+__all__ = ["Borrowed", "PoolExhausted", "SessionContext", "SessionPool", "new_session_id"]
 
 _log = logging.getLogger(__name__)
 
 # A shared store is polled for releases made in other processes: by one waiter per
 # process at a time (the others sleep until a release here or their turn), this soon,
 # doubling up to POLL_MAX_S. A process-local store needs no polling: every release comes
-# through notify(). LOCAL_RECHECK_S is only a safety net there, and NOT_POLLING_RECHECK_S
+# through _notify(). LOCAL_RECHECK_S is only a safety net there, and NOT_POLLING_RECHECK_S
 # for the waiters on a shared store whose turn it is not.
 POLL_MIN_S = 0.025
 POLL_MAX_S = 0.1
@@ -45,80 +49,8 @@ STOP_RETRY_S = 30.0  # a stop not confirmed after this long is made again, by an
 STORE_WARNING_EVERY_S = 30.0  # a store that keeps failing is reported this often
 
 
-class PoolExhausted(Exception):
-    """No session could be had within acquire_timeout_s (or too many callers were waiting)."""
-
-
 def new_session_id() -> str:
     return f"pool-{uuid.uuid4().hex}"  # AgentCore needs >= 33 characters; this is 37
-
-
-class Borrowed:
-    """What `with pool.session()` yields."""
-
-    def __init__(self, pool: SessionPool, lease: Lease) -> None:
-        self._pool, self.lease = pool, lease
-        self.id = lease.session_id
-        self.healthy = True
-
-    def report(self, cold: bool | None) -> None:
-        self._pool.report(self.lease, cold)
-
-    def renew(self) -> bool:
-        return self._pool.renew(self.lease)
-
-    async def report_async(self, cold: bool | None) -> None:
-        await self._pool.report_async(self.lease, cold)
-
-    async def renew_async(self) -> bool:
-        return await self._pool.renew_async(self.lease)
-
-
-class _Session:
-    """What pool.session() returns: `with` it, or `async with` it in a coroutine."""
-
-    def __init__(self, pool: SessionPool, timeout: float | None) -> None:
-        self._pool, self._timeout = pool, timeout
-        self._borrowed: Borrowed | None = None
-
-    def __enter__(self) -> Borrowed:
-        self._not_in_use()
-        self._borrowed = Borrowed(self._pool, self._pool.acquire(self._timeout))
-        return self._borrowed
-
-    def __exit__(
-        self,
-        kind: type[BaseException] | None,
-        error: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        b = self._finished(kind)
-        self._pool.release(b.lease, healthy=b.healthy)
-
-    async def __aenter__(self) -> Borrowed:
-        self._not_in_use()
-        self._borrowed = Borrowed(self._pool, await self._pool.acquire_async(self._timeout))
-        return self._borrowed
-
-    async def __aexit__(
-        self,
-        kind: type[BaseException] | None,
-        error: BaseException | None,
-        tb: TracebackType | None,
-    ) -> None:
-        b = self._finished(kind)
-        await self._pool.release_async(b.lease, healthy=b.healthy)
-
-    def _not_in_use(self) -> None:
-        if self._borrowed is not None:
-            raise RuntimeError("this session block is in use: call pool.session() again")
-
-    def _finished(self, kind: type[BaseException] | None) -> Borrowed:
-        b, self._borrowed = self._borrowed, None
-        assert b is not None, "a session is returned only after it was borrowed"
-        if kind is not None:  # unknown state after an error, cancellation included
-            b.healthy = False  # don't lend it again
-        return b
 
 
 class _Blocked(enum.Enum):
@@ -133,6 +65,7 @@ class SessionPool:
         config: Config,
         runtime: RuntimeClient,
         store: SessionStore | None = None,
+        *,
         clock: Callable[[], float] | None = None,
         owner: str | None = None,
         background_threads: int = 2,
@@ -162,7 +95,6 @@ class SessionPool:
             self._limiter = limiter(p.max_new_sessions_per_s, p.new_session_burst, self._elapsed)
         self._background = Background(background_threads)
         self._last_housekeeping = self._elapsed()
-        self._last_callback = -math.inf
         self._saturated_cbs: list[Callable[[PoolState], object]] = []
         self._init_process_state()
         reset_in_forked_child(self)
@@ -187,19 +119,19 @@ class SessionPool:
         self._poller: object | None = None  # the waiter whose turn it is to poll the store
         self._stops_lock = threading.Lock()
         self._stops_under_way: set[str] = set()  # queued or running in this process
-        self._stop_errors_unreported = 0
-        self._last_stop_warning = -math.inf
+        self._stop_warning = Throttled(STOP_RETRY_S, self._elapsed)
         self._returns_lock = threading.Lock()
         # Returns the store could not be told of: (lease, returned at, retire).
         self._returns_owed: deque[tuple[Lease, float, bool]] = deque()
         self._settling_queued = False
-        self._store_warning_lock = threading.Lock()
         # Per kind of trouble, busy or down, so that one does not hide the other.
-        self._store_errors_unreported = {False: 0, True: 0}
-        self._last_store_warning = {False: -math.inf, True: -math.inf}
+        self._store_warnings = {
+            busy: Throttled(STORE_WARNING_EVERY_S, self._elapsed) for busy in (False, True)
+        }
         self._housekeeping_lock = threading.Lock()
         self._housekeeping_queued = False
         self._callback_lock = threading.Lock()
+        self._last_callback = -math.inf
 
     def _reset_after_fork(self) -> None:
         """In a forked child, the parent's waiters and threads don't exist."""
@@ -209,7 +141,7 @@ class SessionPool:
         self._background._reset_after_fork()
 
     # -- lendability ----------------------------------------------------
-    def cutoffs(self, now: float) -> tuple[float, float]:
+    def _cutoffs(self, now: float) -> tuple[float, float]:
         """A session is lendable if last used after [0] and created after [1]."""
         s = self.config.session
         return (
@@ -218,11 +150,11 @@ class SessionPool:
         )
 
     # -- borrow -----------------------------------------------------------
-    def try_acquire(self, count_saturation: bool = True) -> Lease | None:
+    def try_acquire(self) -> Lease | None:
         """Non-blocking. None means nothing is free and no new session may start now
         (the pool is full, or pool.max_new_sessions_per_s says not yet), or the store
         was too busy to say (StoreBusy)."""
-        got = self._attempt(count_saturation)
+        got = self._attempt(count=True)
         return got if isinstance(got, Lease) else None
 
     def acquire(self, timeout: float | None = None) -> Lease:
@@ -253,11 +185,11 @@ class SessionPool:
             reason = f"no session free within {timeout}s (capacity {p.capacity})"
         return self._exhausted(reason)
 
-    def session(self, timeout: float | None = None) -> _Session:
+    def session(self, timeout: float | None = None) -> SessionContext:
         """Borrow for the length of a `with` block, or an `async with` block in a
         coroutine. A session that leaves the block with an error, a cancellation
         included, is not lent again."""
-        return _Session(self, timeout)
+        return SessionContext(self, timeout)
 
     # -- the same from asyncio (see _aio: each call runs on a thread of its own) --
     async def acquire_async(self, timeout: float | None = None) -> Lease:
@@ -268,11 +200,13 @@ class SessionPool:
         )
 
     async def release_async(
-        self, lease: Lease, healthy: bool = True, cold: bool | None = None
+        self, lease: Lease, *, healthy: bool = True, cold: bool | None = None
     ) -> None:
         """release() for a coroutine. Made even if the coroutine is cancelled meanwhile,
         and on the loop itself if the process can start no more threads."""
-        await in_thread(lambda: self.release(lease, healthy, cold), on_loop_if_no_thread=True)
+        await in_thread(
+            lambda: self.release(lease, healthy=healthy, cold=cold), on_loop_if_no_thread=True
+        )
 
     async def renew_async(self, lease: Lease) -> bool:
         return await in_thread(lambda: self.renew(lease), on_loop_if_no_thread=True)
@@ -286,7 +220,9 @@ class SessionPool:
         return self._waiting
 
     # -- return -----------------------------------------------------------
-    def release(self, lease: Lease, healthy: bool = True, cold: bool | None = None) -> None:
+    def release(self, lease: Lease, *, healthy: bool = True, cold: bool | None = None) -> None:
+        """Give a session back. healthy=False: something went wrong with it, so it is
+        stopped rather than lent again. cold: the agent's cold_start flag, as report()."""
         if cold is not None:
             self.report(lease, cold)
         if not lease.managed:
@@ -305,11 +241,11 @@ class SessionPool:
             self._store_failed(error)
             return False
         if result == "stale":
-            self.stats.inc("stale_releases")
+            self.stats.inc("stale_leases")
         elif result == "retired":
             self._stop(lease.session_id)  # its slot frees up once the stop is done
         else:
-            self.notify()
+            self._notify()
         return True
 
     def _settle_returns(self) -> None:
@@ -352,7 +288,7 @@ class SessionPool:
             self._store_failed(error)
             return True
         if not ok:
-            self.stats.inc("stale_releases")
+            self.stats.inc("stale_leases")
         return ok
 
     def report(self, lease: Lease, cold: bool | None) -> None:
@@ -374,14 +310,15 @@ class SessionPool:
         """Take back expired leases, forget sessions the runtime has reclaimed, make the
         stops still owed and, with session.on_retire: stop, stop the sessions no longer
         lent. Borrowing runs this by itself every pool.housekeeping_interval_s; call it
-        to force a pass."""
+        to force a pass. Raises StoreUnavailable (StoreBusy included) if the store
+        fails; the pass in the background counts that instead."""
         self._settle_returns()  # first: a return owed must not be mistaken for a lost lease
         now = self.clock()
         reaped = self.store.reap(now, self.idle_timeout_s)
         for sid in reaped.expired_leases:
             # The holder vanished mid-request and may still be running: never lend
             # this microVM to someone else. Stop it instead.
-            self.stats.inc("lease_expired")
+            self.stats.inc("leases_expired")
             self._stop(sid)
         self.stats.inc("idle_expired", len(reaped.idle_gone))
         self.stats.inc("stops_abandoned", len(reaped.stops_abandoned))
@@ -392,11 +329,11 @@ class SessionPool:
                 len(reaped.stops_abandoned),
             )
         if reaped.idle_gone or reaped.stops_abandoned:
-            self.notify(everyone=True)  # all of that is settled before the store is asked again
+            self._notify(everyone=True)  # all of that is settled before the store is asked again
         for sid in self.store.stops_due(now, STOP_RETRY_S):
             self._stop(sid)  # one that failed, or that its process never got to make
         if self.config.session.on_retire == "stop":
-            idle_cut, age_cut = self.cutoffs(now)
+            idle_cut, age_cut = self._cutoffs(now)
             while (victim := self.store.pop_draining(now, idle_cut, age_cut)) is not None:
                 self._stop(victim)
 
@@ -423,12 +360,12 @@ class SessionPool:
         be reached: the outage is counted in stats.store_errors and logged, as for any
         other store call, and no number is made up in its place."""
         try:
-            return self.store.snapshot(*self.cutoffs(self.clock()))
+            return self.store.state(*self._cutoffs(self.clock()))
         except StoreUnavailable as error:
             self._store_failed(error)
             return None
 
-    def snapshot(self) -> dict[str, float]:
+    def metrics(self) -> dict[str, float]:
         """The counts, capacity and waiting callers; the five numbers read from the store
         (free, draining, leased, stopping, saturation) are left out while it is down."""
         st = self.state()  # first, so that a failed read is in store_errors
@@ -445,7 +382,7 @@ class SessionPool:
             "saturation": st.leased / capacity,
         }
 
-    def notify(self, everyone: bool = False) -> None:
+    def _notify(self, everyone: bool = False) -> None:
         """Tell waiting acquire() calls that a session may be free: one retries per
         call, or all of them with everyone=True."""
         if self._waiting == 0:  # a caller about to wait re-checks after joining
@@ -463,7 +400,7 @@ class SessionPool:
         """One try. grant: a new-session grant the caller already holds (a booking come due)."""
         self._housekeep_if_due()
         now = self.clock()
-        idle_cut, age_cut = self.cutoffs(now)
+        idle_cut, age_cut = self._cutoffs(now)
         p = self.config.pool
         try:
             lease = self.store.acquire(self.owner, now, p.lease_ttl_s, idle_cut, age_cut)
@@ -491,7 +428,7 @@ class SessionPool:
             self._store_failed(error)
             if grant:
                 self._give_back(grant)
-            self.notify(everyone=True)  # those waiting fall back too, not at their next poll
+            self._notify(everyone=True)  # those waiting fall back too, not at their next poll
             return self._unmanaged(now)
         if lease:
             self.stats.inc("created")
@@ -533,7 +470,7 @@ class SessionPool:
                 if isinstance(got, Lease) and got.managed:
                     # Found one: there may be more, returned elsewhere at the same time.
                     # The next waiter looks at once, and so on until one finds nothing.
-                    self.notify()
+                    self._notify()
 
     def _book(self) -> None:
         """Book the waiters' next new-session grant, unless they have one. One booking
@@ -702,7 +639,7 @@ class SessionPool:
                 return
             self._last_callback = now
         try:
-            st = self.store.snapshot(idle_cut, age_cut)
+            st = self.store.state(idle_cut, age_cut)
         except StoreUnavailable as error:  # nothing to tell the hooks; the caller is still answered
             self._store_failed(error)
             return
@@ -718,19 +655,14 @@ class SessionPool:
         and reported apart: it is load, and an alarm on store_errors means an outage."""
         busy = isinstance(error, StoreBusy)
         self.stats.inc("store_busy" if busy else "store_errors")
-        now = self._elapsed()
-        with self._store_warning_lock:
-            self._store_errors_unreported[busy] += 1
-            if 0 <= now - self._last_store_warning[busy] < STORE_WARNING_EVERY_S:
-                return
-            failed = self._store_errors_unreported[busy]
-            self._store_errors_unreported[busy] = 0
-            self._last_store_warning[busy] = now
+        failed = self._store_warnings[busy].due()
+        if not failed:
+            return
         if busy:
             _log.warning(
                 "the session store was too busy for %d call(s); latest: %s. Borrows wait "
                 "as for a full pool and returns are made again later. Give the store more "
-                "room (for RedisStore.from_url: max_connections, timeout_s) or let fewer "
+                "room (more connections, a longer timeout_s, more capacity) or let fewer "
                 "callers wait at once (pool.max_waiters)",
                 failed,
                 error,
@@ -747,13 +679,9 @@ class SessionPool:
         """One warning per retry period, however many stops fail. An outage must not
         flood the log, but a stop that never works (a missing permission, say) leaves
         sessions holding their places: the log has to say why."""
-        now = self._elapsed()
-        with self._stops_lock:
-            self._stop_errors_unreported += 1
-            if 0 <= now - self._last_stop_warning < STOP_RETRY_S:
-                return
-            failed, self._stop_errors_unreported = self._stop_errors_unreported, 0
-            self._last_stop_warning = now
+        failed = self._stop_warning.due()
+        if not failed:
+            return
         _log.warning(
             "could not stop %d session(s); latest error: %r. A pooled session keeps its "
             "place and the stop is tried again every %.0f s until its idle timeout",
@@ -817,4 +745,4 @@ class SessionPool:
         except StoreUnavailable as error:  # the store still waits for it: the retry reports again
             self._store_failed(error)
             return
-        self.notify()  # its slot is free now
+        self._notify()  # its slot is free now

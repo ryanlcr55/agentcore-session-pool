@@ -25,24 +25,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 
+from ..errors import StoreBusy, StoreUnavailable
 from ..limits import Grant
-
-FREE = "FREE"
-LEASED = "LEASED"
-STOPPING = "STOPPING"
 
 ReleaseResult = Literal["freed", "retired", "stale"]
 
-
-class StoreUnavailable(Exception):
-    """The backing store can't be reached. The pool falls back to a fresh session."""
-
-
-class StoreBusy(StoreUnavailable):
-    """The store is up but could not take this call in time: all connections in use,
-    throttled. The pool is loaded, not cut off, so a borrow keeps waiting under the
-    pool's own rules instead of falling back to a fresh session. Elsewhere it is
-    handled as StoreUnavailable."""
+PREFIX = "agentcore-session-pool"  # what a shared store's keys or items start with
 
 
 @dataclass(frozen=True)
@@ -53,20 +41,6 @@ class Lease:
     expires_at: float
     reused: bool  # True = an existing session was borrowed, so it should be warm
     managed: bool = True  # False = overflow / fallback session the store doesn't track
-
-
-@dataclass
-class SessionRecord:
-    session_id: str
-    created_at: float  # when the current microVM was (re)created, as far as we know
-    last_used_at: float  # the runtime's idle timer restarts here, as far as we know
-    state: str = FREE
-    owner: str | None = None
-    token: int = 0
-    lease_expires_at: float = 0.0
-    uses: int = 0
-    doomed: bool = False  # flushed while lent out: retire on release
-    stop_tried_at: float = 0.0  # when someone last set out to stop it
 
 
 @dataclass(frozen=True)
@@ -165,7 +139,9 @@ class SessionStore(Protocol):
         it was made. Otherwise it lapses: giving its slot out again would let two
         callers share it. Sending the same return again changes nothing."""
 
-    def snapshot(self, idle_cutoff: float, age_cutoff: float) -> PoolState: ...
+    def state(self, idle_cutoff: float, age_cutoff: float) -> PoolState:
+        """How many sessions are in each state. Need not be one instant's picture: a
+        store may count them in several reads."""
 
     # The keepers' lead: every process may run a Keeper, and the one that leads does
     # the keeping. Like the schedule, a store with a clock of its own times it by that.
@@ -175,3 +151,15 @@ class SessionStore(Protocol):
 
     def resign(self, holder: str) -> None:
         """Give the lead up, if holder has it, so another can take it at once."""
+
+
+__all__ = [
+    "Grant",
+    "Lease",
+    "PoolState",
+    "ReapResult",
+    "ReleaseResult",
+    "SessionStore",
+    "StoreBusy",
+    "StoreUnavailable",
+]

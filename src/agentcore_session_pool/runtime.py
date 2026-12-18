@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
+
+from .errors import ConfigError
 
 if TYPE_CHECKING:
     from botocore.config import Config
+
+    from .config import RuntimeConfig
 
 
 class RuntimeClient(Protocol):
@@ -22,23 +26,53 @@ class RuntimeClient(Protocol):
 
 
 class BotoRuntime:
-    """Adapter for a real runtime. Not yet run against a real runtime: verify it in a
-    test environment before relying on it.
+    """The pool's calls to a runtime through boto3: GetAgentRuntime, a ping
+    (InvokeAgentRuntime) and StopRuntimeSession.
 
     The agent must answer {"action": "ping"} without calling a model and include
     {"cold_start": bool} in the reply -- see agentcore_session_pool.agent.warm_guard.
     """
 
     def __init__(
-        self, arn: str, region: str, qualifier: str = "DEFAULT", config: Config | None = None
+        self,
+        arn: str,
+        *,
+        region: str | None = None,
+        qualifier: str = "DEFAULT",
+        config: Config | None = None,
+        session: Any = None,
     ) -> None:
-        """config: botocore settings for both clients, e.g. timeouts and retries. Left
-        out, boto3's own apply: 60 s to connect, 60 s to read, its default retries."""
-        import boto3
+        """arn: the agent runtime's ARN. region: left out, the ARN's.
+        config: botocore settings for both clients, e.g. timeouts and retries. Left
+        out, boto3's own apply: 60 s to connect, 60 s to read, its default retries.
+        session: a boto3 Session to make the clients from (a profile, credentials);
+        left out, boto3's default session."""
+        region = region or _region_of(arn)
+        if session is None:
+            import boto3
 
+            session = boto3
         self.arn, self.qualifier = arn, qualifier
-        self._data = boto3.client("bedrock-agentcore", region_name=region, config=config)
-        self._control = boto3.client("bedrock-agentcore-control", region_name=region, config=config)
+        self._data = session.client("bedrock-agentcore", region_name=region, config=config)
+        self._control = session.client(
+            "bedrock-agentcore-control", region_name=region, config=config
+        )
+
+    @classmethod
+    def from_config(
+        cls, runtime: RuntimeConfig, *, config: Config | None = None, session: Any = None
+    ) -> BotoRuntime:
+        """From a configuration's runtime section: BotoRuntime.from_config(cfg.runtime).
+        Its region, if empty, is the ARN's."""
+        if not runtime.arn:
+            raise ConfigError("runtime.arn is required to call a runtime")
+        return cls(
+            runtime.arn,
+            region=runtime.region or None,
+            qualifier=runtime.qualifier,
+            config=config,
+            session=session,
+        )
 
     def get_lifecycle(self) -> tuple[float, float]:
         runtime_id = self.arn.rsplit("/", 1)[-1]
@@ -75,6 +109,14 @@ class BotoRuntime:
             # job is done, and only that one names the session.
             if session_id not in str(error):
                 raise
+
+
+def _region_of(arn: str) -> str:
+    """arn:aws:bedrock-agentcore:<region>:<account>:runtime/<id> -> <region>."""
+    parts = arn.split(":")
+    if len(parts) < 6 or parts[0] != "arn" or not parts[3]:
+        raise ValueError(f"no region in {arn!r}: give region, or the runtime's full ARN")
+    return parts[3]
 
 
 def _reply(raw: bytes) -> dict[str, object]:

@@ -24,14 +24,14 @@ def register(store, folder, rounds, capacity):
         if lease is None:
             continue
         won += 1
-        most = max(most, store.snapshot(float("-inf"), float("-inf")).total)
+        most = max(most, store.state(float("-inf"), float("-inf")).total)
         store.release(lease, time.time(), retire=True)
         store.stopped(lease.session_id)
     return {"won": won, "most": most}
 
 
 def main(mode, url, schema, name, folder, *args):
-    store = PostgresStore.from_url(url, name, schema=schema)
+    store = PostgresStore.from_url(url, name=name, schema=schema)
     os.close(os.open(os.path.join(folder, f"ready-{os.getpid()}"), os.O_CREAT | os.O_EXCL))
     while not os.path.exists(os.path.join(folder, "go")):
         time.sleep(0.001)

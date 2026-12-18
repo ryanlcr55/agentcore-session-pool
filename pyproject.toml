@@ -13,6 +13,7 @@ dependencies = ["PyYAML>=6"]
 keywords = ["aws", "bedrock", "agentcore", "session", "pool", "cold-start"]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -33,8 +34,12 @@ redis = ["redis>=5"]
 # psycopg-pool 3.3: ConnectionPool.drain()
 postgres = ["psycopg>=3.2", "psycopg-pool>=3.3"]
 otel = ["opentelemetry-api>=1.20"]
+
+# PEP 735: for working on this package, never installed with it.
+# uv pip install -e . --group dev   (or pip >= 25.1: pip install -e . --group dev)
+[dependency-groups]
 dev = [
-    "boto3>=1.40",
+    "boto3>=1.45",
     "build>=1.2",
     "mypy==2.4.*",   # pinned: new releases add checks and would fail CI without a code change
     "opentelemetry-sdk>=1.20",
