@@ -136,6 +136,18 @@ def _guarded(
     return call
 
 
+def _already(was: dict[str, Any] | None, lease: Lease, state: str, now: float) -> bool:
+    """Whether a return whose condition failed is this very return, made already and
+    sent again by botocore after a lost reply: same lease (a later borrow changes the
+    token) and same time (a second return of the lease, made later, is stale)."""
+    return (
+        was is not None
+        and was["state_at"]["S"].startswith(state)
+        and int(was["tok"]["N"]) == lease.token
+        and float(was["used"]["N"]) == now
+    )
+
+
 class DynamoDBStore:
     shared = True
 
@@ -430,7 +442,7 @@ class DynamoDBStore:
 
     def _lease(self, item: Item, owner: str, expires: float) -> Lease | None:
         token = secrets.randbits(63)
-        done, _ = self._update(
+        done, was = self._update(
             SESSION + item.session_id,
             "SET #sa = :to, #t = :new, #o = :owner",
             "#sa = :seen AND #t = :tok AND #c = :created",
@@ -442,8 +454,13 @@ class DynamoDBStore:
                 ":tok": {"N": item.token},
                 ":created": {"N": item.created},
             },
+            old=True,
         )
-        return Lease(item.session_id, token, owner, expires, True) if done else None
+        # A lost reply sent again finds the session already lent: on this token, which
+        # no one else has, it was this borrow.
+        if done or (was is not None and int(was["tok"]["N"]) == token):
+            return Lease(item.session_id, token, owner, expires, True)
+        return None
 
     def _forget(self, item: Item) -> bool:
         """Delete a session that is still as read, and free its slot."""
@@ -562,18 +579,19 @@ class DynamoDBStore:
                 {**values, ":to": string(STATE_FREE + time_key(now))},
                 old=True,
             )
-            if freed:
+            if freed or _already(was, lease, STATE_FREE, now):  # or this return, sent again
                 return "freed"
             if was is None or not holds(was, lease):
                 return "stale"
             # Doomed by a flush: retire it.
-        retired, _ = self._update(
+        retired, was = self._update(
             sk,
             "SET #sa = :to, #u = :now REMOVE #d",  # in use until now, as far as we know
             held,
             {**values, ":to": string(STATE_STOPPING + time_key(now))},
+            old=True,
         )
-        return "retired" if retired else "stale"
+        return "retired" if retired or _already(was, lease, STATE_STOPPING, now) else "stale"
 
     @_guarded
     def pop_draining(self, now: float, idle_cutoff: float, age_cutoff: float) -> str | None:

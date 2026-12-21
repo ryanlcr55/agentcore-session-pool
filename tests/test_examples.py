@@ -41,6 +41,7 @@ def boto_runtime(runtime):
     return types.SimpleNamespace(from_config=lambda *args, **kwargs: runtime)
 
 
+@unittest.skipUnless(importlib.util.find_spec("botocore"), "the handler needs boto3")
 class KeepWarmHandler(unittest.TestCase):
     def setUp(self):
         self.module = load_handler()

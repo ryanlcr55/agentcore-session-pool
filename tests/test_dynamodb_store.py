@@ -225,6 +225,73 @@ class SentTwice(OnDynamoDB, unittest.TestCase):
         self.assertIsNone(store.register("s4", "a", 2, TTL, 2))
 
 
+class SendsTwice:
+    """A real client whose next update reaches the table twice, as when botocore
+    got no reply and sent it again: the caller sees the copy's answer."""
+
+    def __init__(self, client):
+        self.client, self.armed = client, True
+
+    def __getattr__(self, name):
+        method = getattr(self.client, name)
+        if name != "update_item":
+            return method
+
+        def update(**kwargs):
+            if self.armed:
+                self.armed = False
+                method(**kwargs)
+            return method(**kwargs)
+
+        return update
+
+
+@needs_server
+class UpdatesSentTwice(OnDynamoDB, unittest.TestCase):
+    """CI review: a borrow whose reply was lost left its session lent to no one."""
+
+    def store_sending_twice(self):
+        store = self.new_store()
+        store._client = SendsTwice(store._client)
+        return store
+
+    def test_a_borrow_sent_twice_is_still_lent(self):
+        store = self.store_sending_twice()
+        store.release(store.register("s1", "a", 0, TTL, 4), 1)
+        store._client.armed = True
+        lease = store.acquire("a", 2, TTL, ANY, ANY)
+        self.assertIsNotNone(lease)
+        self.assertEqual(store.release(lease, 3), "freed")
+        self.assertEqual(store.state(ANY, ANY).free, 1)
+
+    def test_a_return_sent_twice_is_freed(self):
+        store = self.store_sending_twice()
+        lease = store.register("s1", "a", 0, TTL, 4)
+        store._client.armed = True
+        self.assertEqual(store.release(lease, 1), "freed")
+        self.assertEqual(store.state(ANY, ANY).free, 1)
+
+    def test_a_retirement_sent_twice_is_retired(self):
+        store = self.store_sending_twice()
+        lease = store.register("s1", "a", 0, TTL, 4)
+        store._client.armed = True
+        self.assertEqual(store.release(lease, 1, retire=True), "retired")
+        self.assertEqual(store.state(ANY, ANY).stopping, 1)
+
+    def test_a_return_after_someone_else_borrowed_it_is_still_stale(self):
+        store = self.new_store()
+        lease = store.register("s1", "a", 0, TTL, 4)
+        store.release(lease, 1)
+        self.assertIsNotNone(store.acquire("b", 2, TTL, ANY, ANY))
+        self.assertEqual(store.release(lease, 3), "stale")
+
+    def test_a_second_return_of_the_same_lease_later_is_stale(self):
+        store = self.new_store()
+        lease = store.register("s1", "a", 0, TTL, 4)
+        store.release(lease, 1)
+        self.assertEqual(store.release(lease, 2), "stale")
+
+
 @needs_server
 class OnePoolPerName(OnDynamoDB, unittest.TestCase):
     def test_stores_on_the_same_name_are_one_pool(self):

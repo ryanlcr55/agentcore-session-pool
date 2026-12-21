@@ -191,8 +191,10 @@ botocore resends a request that got no reply.
   already made.
 - A stop confirmation or a forget sent again finds the item gone and does not change the
   count a second time.
-- A borrow sent again lends one session to nobody; it is stopped when that lease runs
-  out (the same trade-off as Redis).
+- A borrow or a return sent again finds its own write already made: the item carries
+  the new lease token (a random 63-bit number only that call knows) or, for a return,
+  the same token and the same time. The call gets its answer as if sent once. A second
+  return of the same lease at a later time is still `stale`.
 
 ## Other notes
 
