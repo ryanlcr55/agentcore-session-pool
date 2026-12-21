@@ -243,4 +243,4 @@ protocol yourself ([docs/how-it-works.md](docs/how-it-works.md#writing-your-own-
 
 ## License
 
-Not decided yet.
+[MIT](LICENSE) © 2026 Ryan Li

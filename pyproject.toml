@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.26"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -8,7 +8,9 @@ dynamic = ["version"]
 description = "Pool Amazon Bedrock AgentCore Runtime sessions like database connections: no cold starts, no idle sessions eating the account quota. Stateless agents only."
 readme = "README.md"
 requires-python = ">=3.11"
-authors = [{ name = "RyanLi", email = "lcrob55@gmail.com" }]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ryan Li", email = "lcrob55@gmail.com" }]
 dependencies = ["PyYAML>=6"]
 keywords = ["aws", "bedrock", "agentcore", "session", "pool", "cold-start"]
 classifiers = [
@@ -63,6 +65,7 @@ include = [
     "/examples",
     "/config.example.yaml",
     "/README.md",
+    "/LICENSE",
     "/CONTRIBUTING.md",
     # Only the published pages: docs/ also holds local files that are never published.
     "/docs/api.md",
