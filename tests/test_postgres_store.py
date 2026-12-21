@@ -106,7 +106,10 @@ class PostgresStoreContract(OnPostgres, StoreContract, unittest.TestCase):
     server's own."""
 
     def new_store(self):
-        return super().new_store(server_time=False)
+        # These tests are about answers, not speed: 16 threads on one row of a slow CI
+        # runner waited past the default lock_timeout (a fifth of timeout_s) and got
+        # StoreBusy, which the pool waits out. Timeouts have tests of their own.
+        return super().new_store(server_time=False, timeout_s=5.0)
 
 
 @needs_server
