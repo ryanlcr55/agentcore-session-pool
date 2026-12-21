@@ -460,7 +460,10 @@ class StoreContract:
         for w in workers:
             w.start()
         for w in workers:
-            w.join(30)
+            w.join(300)
+        # Checking the store while a worker still holds a lease would fail for the wrong
+        # reason: CI run 3 did so after the 30 s this used to wait on a slow runner.
+        self.assertEqual([w.name for w in workers if w.is_alive()], [])
         self.assertEqual(errors, [])
 
     # -- the keeper's lead ------------------------------------------------
