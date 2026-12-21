@@ -1,8 +1,5 @@
 # How it works
 
-Evidence labels (`[AWS]`, `[local]`, `[AWS docs]`, `[estimate]`) are explained in the
-[README](../README.md#evidence-labels).
-
 ## The model: borrow and return
 
 Each request borrows one session and returns it when done. The pool does not pre-warm
@@ -55,6 +52,11 @@ sessions; the others sit idle until the runtime reclaims them at the idle timeou
 pool needs no scale-down algorithm. When a session has been idle for the full idle
 timeout, housekeeping forgets it (`idle_expired`).
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/lifo-dark.svg">
+  <img alt="LIFO: the most recently returned sessions are lent again and again; the rest idle out and AWS reclaims them." src="assets/lifo-light.svg" width="760">
+</picture>
+
 ## When a session may be lent
 
 A free session is lent only if both hold:
@@ -64,9 +66,14 @@ A free session is lent only if both hold:
 - Its creation is more than `session.lifetime_margin_s` (600 s) away from the maximum
   lifetime.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/lendable-dark.svg">
+  <img alt="A free session may be lent until 60 seconds before its idle timeout. In the last 60 seconds it is not lent, and at 900 seconds AWS reclaims it." src="assets/lendable-light.svg" width="760">
+</picture>
+
 The idle timeout and maximum lifetime default to `auto`: the pool reads them from the
-runtime with `GetAgentRuntime` when it starts, so the two cannot disagree. Measured
-values for a default runtime were 900 s and 28,800 s `[AWS]`.
+runtime with `GetAgentRuntime` when it starts, so the two cannot disagree. A
+default runtime reported 900 s and 28,800 s.
 
 A free session that fails these rules is *draining*. It is not lent. By default
 (`session.on_retire: expire`) it is left for the runtime to reclaim. With
@@ -81,7 +88,7 @@ reclaimed: the request lands on a new microVM and pays a cold start anyway. The 
 reports whether this call was the first on its microVM (see
 [agent-side.md](agent-side.md)), and the caller passes the flag to `s.report(cold=...)`.
 A reused session that reports cold is counted in `false_warm`, and the store restarts
-the session's age. 0 false-warms were seen in the AWS runs `[AWS]`.
+the session's age. 0 false-warms were seen in the AWS runs.
 
 ## Stopping sessions count toward capacity
 
@@ -103,14 +110,14 @@ told. The microVM is still alive at AWS until then, so it still holds a quota sl
 `BotoRuntime.stop` treats a 404 `ResourceNotFoundException` as "already stopped" only if
 the message names the session. A wrong runtime ARN or qualifier also returns 404, with a
 different message; that one is raised, so the pool logs it and retries. Both behaviors
-were observed on a real runtime `[AWS]`. If AWS changes the message, the failure is on
+were observed on a real runtime. If AWS changes the message, the failure is on
 the safe side: the stop is retried, then abandoned at the idle timeout, and each such
 session holds its slot up to 15 minutes longer.
 
 ## Rate limit on new sessions
 
 AgentCore allows 25 new sessions per second per account, shared by every endpoint and
-every process `[AWS docs, checked 2026-12-15]`. Above that, requests are throttled.
+every process. Above that, requests are throttled.
 
 The pool keeps itself under `pool.max_new_sessions_per_s` (default 20) with a burst of
 `pool.new_session_burst` (default 5). The algorithm is GCRA, a token bucket stored as
@@ -119,7 +126,12 @@ the defaults. When no slot is left, callers wait for a returned session or for t
 slot, within `acquire_timeout_s`. The waiting callers share one booking of the next slot,
 so a slot they don't use is handed back.
 
-`[local]` load test: 200 requests arriving at once with the default settings waited
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/rate-limit-dark.svg">
+  <img alt="With the defaults, 5 new sessions may start at once, then one every 0.05 seconds: 24 in the first second, then 20 per second." src="assets/rate-limit-light.svg" width="760">
+</picture>
+
+In a load test, 200 requests arriving at once with the default settings waited
 p50 1.8 s, p99 2.7 s; without a limit, 200 sessions started at once.
 
 - With the memory store, the limit is per process.
@@ -140,8 +152,8 @@ The pool must not become a single point of failure.
 - **Returns during an outage are kept.** The pool remembers returns it could not deliver
   and replays them when the store answers again: at the start of the next housekeeping
   pass (before expired leases are reaped, so they are not mistaken for lost leases), or in
-  the background after the next successful borrow. `[local]` Redis frozen for 1.1 s, 9
-  sessions returned meanwhile: all 9 came back to the pool after recovery, none stopped.
+  the background after the next successful borrow. With Redis frozen for 1.1 s and 9
+  sessions returned meanwhile, all 9 came back to the pool after recovery, none stopped.
 - **Store busy** (`StoreBusy`, a subclass of `StoreUnavailable`): the store answered,
   but could not take the call in time (all connections in use, throttled). A borrow
   waits as for a full pool instead of starting a session: the store is loaded, not down,
@@ -170,8 +182,8 @@ runtime calls or callbacks. Each return wakes one waiter.
   polls at a time; the others wait for a local return, the rate-limit alarm, or a check
   every 2.5–5 s. When a waiter finds a session, the next waiter looks at once.
 
-`[local]` 2,000 asyncio callers competing for 20 sessions on Redis: all served within
-4.5 s, no cold starts, no timeouts.
+2,000 asyncio callers competing for 20 sessions on Redis were all served within 4.5 s,
+with no cold starts and no timeouts.
 
 `pool.on_saturated(callback)` is called at most once a second when a caller finds the
 pool full. A callback that raises does not affect the borrow.

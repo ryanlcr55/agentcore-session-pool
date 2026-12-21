@@ -120,7 +120,7 @@ since start says nothing about the last minute).
 
 ## CloudWatch metrics from AgentCore itself
 
-`[AWS]` `ActiveSessionCount` has one sample per minute. During the quota run the account
+`ActiveSessionCount` has one sample per minute. During the quota run the account
 was full (2,500) for about 45 s, yet the samples read 1,492, 1,516 and 59. To know whether
 you hit the quota, watch `Throttles` or `ServiceQuotaExceededException` itself, not this
 metric.

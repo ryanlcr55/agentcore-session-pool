@@ -1,7 +1,5 @@
 # Sharing a pool through Redis
 
-Evidence labels are explained in the [README](../../README.md#evidence-labels).
-
 Without a store argument, the pool lives in one process. To let several machines,
 workers or Lambda execution environments share the same sessions, keep the session list
 in Redis.
@@ -52,11 +50,11 @@ RedisStore(client, *, name, returns_client=None, prefix=..., server_time=True, o
   is not treated as down. A store of your own raises `StoreBusy` in that case.
 - **Connections for returns.** `from_url` keeps another `max(2, max_connections // 10)`
   connections only for returns (`release`, `stopped`). A return is what frees a session
-  for waiting callers, so it must not queue behind borrows. `[local]` With 4 connections
+  for waiting callers, so it must not queue behind borrows. With 4 connections
   and Redis slowed by 10 ms, 200 threads for 5 s: successful borrows went from 200 to
   550, and returns that could not get a connection from 80 to 0. With your own clients,
   pass `RedisStore(client, name=..., returns_client=...)`.
-- **Your own client.** Give it short timeouts and at most one retry. `[local]` With
+- **Your own client.** Give it short timeouts and at most one retry. With
   redis-py 8.2.1, `redis.Redis(host=...)` with default settings took 3.8 s to give up on
   a server that was down.
 - Call `store.close()` to close the connections of a store made by `from_url`.
@@ -74,7 +72,7 @@ RedisStore(client, *, name, returns_client=None, prefix=..., server_time=True, o
 - A `RedisCluster` client that finds no node raises `RedisClusterException`, which is
   not a `RedisError`; the store catches it too.
 
-`[local]` A Lambda-like caller after a freeze: a connection closed by Redis reconnected
+A Lambda-like caller after a freeze: a connection closed by Redis reconnected
 in about 2 ms; a connection silently dropped by a NAT timed out after 0.5 s and the
 resend succeeded. Both borrowed the same session as before and counted no store error.
 
@@ -86,7 +84,7 @@ own clock: keep machine clocks well within `lease_ttl_s` of each other (NTP is e
 
 If your Redis does not let scripts read the time, pass `server_time=False`. Each machine
 then uses its own clock: a clock difference of d seconds lets d × rate extra new
-sessions start at one instant (at 20/s, 50 ms lets 1 more through) `[local]`, and moves
+sessions start at one instant (at 20/s, 50 ms lets 1 more through), and moves
 the Keeper handover d seconds early or late.
 
 ## Redis settings
@@ -120,9 +118,9 @@ A client that gets no reply sends the command again, so a script may run twice:
 ## Tested
 
 - Redis 7.4: standalone, cluster mode, and a one-node cluster through a `RedisCluster`
-  client pass the full shared store test suite `[local]`. A randomized test compares
+  client pass the full shared store test suite. A randomized test compares
   every step with the memory store.
-- `[local]` One borrow + return: p50 0.43 ms, p99 0.54 ms; about 6,000 borrow+return per
+- One borrow + return: p50 0.43 ms, p99 0.54 ms; about 6,000 borrow+return per
   second with 8 threads. The ceiling was not measured. A script takes about 18 µs inside
   Redis.
 - **Not tested:** clusters with several shards, Amazon ElastiCache, Amazon MemoryDB,

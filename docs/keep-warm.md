@@ -1,9 +1,7 @@
 # Keep-warm
 
-Evidence labels are explained in the [README](../README.md#evidence-labels).
-
 With steady traffic you don't need keep-warm: borrow and return alone gave 0% cold
-starts in the AWS runs `[AWS]`. Keep-warm helps when requests can be more than the idle
+starts in the AWS runs. Keep-warm helps when requests can be more than the idle
 timeout (15 minutes by default) apart, or before a known peak.
 
 A `Keeper` keeps `keep_warm.min_free` sessions lendable. Each run (a *tick*) pings idle
@@ -11,7 +9,7 @@ sessions that are about to stop being lendable and starts new sessions until eno
 free. **This is the only feature that costs extra**: it keeps sessions alive on purpose.
 When no `Keeper` runs, nothing is kept warm.
 
-`[AWS]` Each new session cost about US$0.0004–0.0006 in the test runs, even with an
+Each new session cost about US$0.0004–0.0006 in the test runs, even with an
 empty agent, from CloudWatch usage metrics × list prices (CloudWatch usage is a
 monitoring estimate; the bill may differ). The cost of keeping a session alive past 2
 minutes of idle time **has not been measured**.
@@ -126,15 +124,15 @@ exactly one of `redis_url` and `redis_url_secret_arn`, `subnet_ids`, `security_g
   rotated password in the secret).
 - If a `Keeper` in a long-running service already leads, the Lambda tick does nothing and
   returns `led: 0`.
-- **Invocation.** The schedule invokes the function asynchronously `[AWS docs]`. If the
+- **Invocation.** The schedule invokes the function asynchronously. If the
   previous tick is still running, the new call is throttled and Lambda retries it for up
   to 60 s (the event's maximum age): it runs late, right after the previous tick, or is
   dropped after 60 s. A failed tick is not retried; the next one is a minute away.
 - **Reserved concurrency needs room.** Lambda requires at least 100 unreserved concurrent
-  executions in the account `[AWS docs]`. A new account limited to 10 must raise its
+  executions in the account. A new account limited to 10 must raise its
   limit before deploying.
-- **`min_free` is at most 20.** A tick starts sessions one after another, about 2 s each
-  `[AWS]`, and must finish within the function's 50 s timeout. Each AWS call waits at most
+- **`min_free` is at most 20.** A tick starts sessions one after another, about 2 s each,
+  and must finish within the function's 50 s timeout. Each AWS call waits at most
   3 s to connect and 10 s for an answer, with one retry, so one stuck call fails only that
   session.
 - **When the schedule stops**, sessions idle until the runtime reclaims them. Nothing
@@ -168,5 +166,5 @@ on the runtime, and `secretsmanager:GetSecretValue` on the secret if given.
   wrong settings are rejected. CI runs it.
 - `handler.py`, packaged as a zip (arm64, Python 3.13, about 23 MB), ran ticks against a
   local Redis with a stand-in runtime; the warmed sessions were then lent by the
-  application's pool `[local]`.
+  application's pool.
 - **It has never been deployed to or run on AWS.**

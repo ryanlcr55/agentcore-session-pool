@@ -1,7 +1,5 @@
 # Sharing a pool through PostgreSQL
 
-Evidence labels are explained in the [README](../../README.md#evidence-labels).
-
 > **Tested only on a local PostgreSQL 17.** RDS, Aurora, RDS Proxy and PgBouncer have not
 > been tested, and cloud latency has not been measured.
 
@@ -83,7 +81,7 @@ deployment check.
 
 At run time the role needs only: `USAGE` on the schema; `SELECT`, `INSERT`, `UPDATE`,
 `DELETE` on `sessions` and `pools`; `SELECT` on `schema_version`. This was tested with a
-role that has only these `[local]`. `create_tables()` also needs to create the schema and
+role that has only these. `create_tables()` also needs to create the schema and
 tables; a database administrator can run the DDL above instead.
 
 ## Constructor and `from_url`
@@ -115,7 +113,7 @@ PostgresStore(connection_pool, *, name, returns_connection_pool=None, schema=...
   session.
 - The pools start with one connection and grow one at a time. Requests that arrive while
   they grow also count as busy. Only a failed connection attempt, or a pool with no
-  connection at all, counts as unreachable. `[local]` 300 requests at once, 50 ms per
+  connection at all, counts as unreachable. With 300 requests at once and 50 ms per
   connect: all 300 borrowed, none counted as unreachable.
 - Each process opens up to `max_connections` plus the return connections. Times the
   number of processes, that must stay under the database's `max_connections` (or RDS
@@ -136,7 +134,7 @@ PostgresStore(connection_pool, *, name, returns_connection_pool=None, schema=...
   session count lives in the pool's row (`held`); adding a session is a conditional
   update that PostgreSQL re-checks on the row's latest version after waiting for its
   lock, so processes together stay within `capacity`.
-- `[local]` 4 processes, 3 sessions, 300 borrow+return each: never held twice at once.
+- 4 processes, 3 sessions, 300 borrow+return each: never held twice at once.
   6 processes adding and stopping sessions: `capacity` 3 never exceeded. 8 and 32
   threads borrowing the same number of free sessions at once: each got one, no
   duplicates.
@@ -162,7 +160,7 @@ doesn't allow it, `server_time=False` uses each machine's clock. Times are store
   counts them.
 - **Lock timeouts, deadlocks, serialization failures** are retried with random backoff,
   up to 4 tries and about 28 ms in total, then `StoreBusy`.
-- `[local]` PostgreSQL restarted (`docker restart`, about 0.3 s): for about 1.5 s borrows
+- PostgreSQL restarted (`docker restart`, about 0.3 s): for about 1.5 s borrows
   got fresh sessions (5 of 5), then reuse resumed, and sessions returned meanwhile all came
   back to the pool.
 
@@ -171,7 +169,7 @@ doesn't allow it, `server_time=False` uses each machine's clock. Times are store
 Each call takes at most about 2 × `timeout_s` + 0.2 s. `statement_timeout` is timed by
 the server, so it cannot help when the whole server freezes (VM paused, storage stuck),
 or when RDS Proxy holds a query during a failover (up to `ConnectionBorrowTimeout`,
-2 minutes by default `[AWS docs]`). TCP still answers then, so `tcp_user_timeout` does not
+2 minutes by default). TCP still answers then, so `tcp_user_timeout` does not
 fire either. So the store keeps its own deadline: waiting for a connection takes at most
 `timeout_s` (then busy), and once it has one, the statement gets `timeout_s` + 0.2 s. If
 no answer comes by then, a watchdog thread shuts down that connection's socket; the
@@ -179,7 +177,7 @@ call fails at once, counts as unreachable, and the connection is replaced. Only 
 statement that used its own full time counts as unreachable; time spent waiting for a
 connection does not. Such a call is not sent again, since it may have run.
 
-`[local]` `docker pause` with 30 threads borrowing and returning: the slowest call took
+With `docker pause` and 30 threads borrowing and returning: the slowest call took
 0.73 s.
 
 ### A network that drops packets
@@ -241,7 +239,7 @@ short `ConnectionBorrowTimeout`.
 - **Set `ConnectionBorrowTimeout` short** (for example 1 s): during a failover, queries
   wait that long for a connection; the default is 2 minutes.
 - Statements are not prepared on the server by default (`prepared=False`), to avoid
-  pinning. `[local]` Prepared or not, borrow+return latency was the same (p50 0.78 vs
+  pinning. Prepared or not, borrow+return latency was the same (p50 0.78 vs
   0.86 ms).
 - Every store statement is its own transaction, so PgBouncer in transaction mode works.
   PgBouncer accepts only the startup parameters it knows (see `ignore_startup_parameters`
@@ -253,7 +251,7 @@ short `ConnectionBorrowTimeout`.
 One borrow + return is two statements, each updating one session row. The pool row is
 written only when a session is added, a grant is taken, a stop is confirmed, a session
 idles out, or the Keeper lead changes, all capped by the 25/s new-session limit.
-`[local]` About 3,300 borrow+return per second with 8 threads; p50 0.78 ms, p99 1.07 ms
+About 3,300 borrow+return per second with 8 threads; p50 0.78 ms, p99 1.07 ms
 per borrow+return. The real ceiling depends on the database and **has not been
 measured**.
 
@@ -268,7 +266,7 @@ parent's pools.
 
 ## Tested
 
-Only on a local PostgreSQL 17.12 `[local]`: the full shared store test suite, a
+Only on a local PostgreSQL 17.12: the full shared store test suite, a
 randomized comparison with the memory store, multi-process tests (no double lending,
 `capacity` never exceeded, one shared rate, one leading Keeper, a dead process's leases
 taken back), a chaos test killing 6 processes with `kill -9` 84 times (afterwards the

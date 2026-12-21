@@ -1,7 +1,5 @@
 # Calling the pool from AWS Lambda
 
-Evidence labels are explained in the [README](../README.md#evidence-labels).
-
 When the caller is a Lambda function, create the pool outside the handler so later calls
 in the same execution environment reuse it (and its store connections), and use a shared
 store:
@@ -53,7 +51,7 @@ queued on a background thread waits for the next call, or never runs if the envi
 is retired.
 
 - **Pooled sessions are safe.** A session to be stopped is recorded as *stopping* in the
-  store, and any environment retries it after 30 s. `[local]` A process killed after a
+  store, and any environment retries it after 30 s. A process killed after a
   return but before the stop: another process stopped the session 31 s later.
 - **Untracked sessions are not.** Sessions started while the store was unreachable, or
   with `on_exhausted: overflow`, are not in the store. If their stop does not run, each
@@ -74,7 +72,7 @@ is retired.
 
 ## Connections after a freeze
 
-`[local]` (a local Redis, not Lambda):
+Tested with a local Redis, not on Lambda:
 
 - A connection closed by the Redis side: the next call reconnected automatically, about
   2 ms extra.

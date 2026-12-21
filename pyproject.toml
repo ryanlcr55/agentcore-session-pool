@@ -74,6 +74,7 @@ include = [
     "/docs/how-it-works.md",
     "/docs/keep-warm.md",
     "/docs/lambda.md",
+    "/docs/limitations.md",
     "/docs/metrics.md",
     "/docs/stores/*.md",
 ]

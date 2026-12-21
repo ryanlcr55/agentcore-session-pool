@@ -1,7 +1,6 @@
 # API
 
 Everything below is importable from `agentcore_session_pool` unless noted.
-Evidence labels are explained in the [README](../README.md#evidence-labels).
 
 ## SessionPool
 
@@ -88,8 +87,8 @@ cold=None)`, `await pool.renew_async(lease)`, `await pool.report_async(lease, co
 - **Thread limit.** A process can start only so many threads (about 4,000 on macOS,
   about 1,000 on Lambda, possibly fewer in a container). When no thread can be started,
   a borrow raises `RuntimeError` and takes nothing; a return runs on the event loop
-  instead, so it is never lost. `[local]` 6,000 calls competing for 20 sessions: 1,885
-  got `RuntimeError`, and the pool lost no session. Use `pool.max_waiters` to cap the
+  instead, so it is never lost. With 6,000 calls competing for 20 sessions, 1,885 got
+  `RuntimeError`, and the pool lost no session. Use `pool.max_waiters` to cap the
   number of waiting callers; callers beyond it get `PoolExhausted` at once.
 - Calls on a closed event loop still return what they borrowed, from their own thread.
 
@@ -126,7 +125,7 @@ runtime = BotoRuntime.from_config(
   stream, or JSON encoded twice). Only a literal `true` counts as a cold start. `stop`
   calls `StopRuntimeSession`.
 
-Checked against a real runtime `[AWS]`: `get_lifecycle` read (900, 28800); a ping on a
+Checked against a real runtime: `get_lifecycle` read (900, 28800); a ping on a
 new session reported a cold start (1.7–2.0 s) and the next ping on it did not (about
 0.2 s); `stop` returned HTTP 200, and a ping right after it landed on a new microVM
 (cold, about 1.5 s); stopping a session already stopped (0, 1, 3, 6 s later) or never
