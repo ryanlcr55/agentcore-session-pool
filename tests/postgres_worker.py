@@ -31,7 +31,7 @@ def register(store, folder, rounds, capacity):
 
 
 def main(mode, url, schema, name, folder, *args):
-    store = PostgresStore.from_url(url, name=name, schema=schema)
+    store = PostgresStore.from_url(url, name=name, schema=schema, timeout_s=5.0)
     os.close(os.open(os.path.join(folder, f"ready-{os.getpid()}"), os.O_CREAT | os.O_EXCL))
     while not os.path.exists(os.path.join(folder, "go")):
         time.sleep(0.001)

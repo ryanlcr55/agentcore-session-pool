@@ -67,6 +67,9 @@ class OnRedis:
 
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
+        # A slow CI runner may miss the default 0.5 s now and then; tests of timeouts
+        # pass timeout_s themselves.
+        options = {"timeout_s": 5.0, **options}
         store = RedisStore.from_url(URL, name=name, prefix=self.prefix, **options)
         self.stores.append(store)
         return store

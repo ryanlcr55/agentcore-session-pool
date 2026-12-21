@@ -70,6 +70,8 @@ class OnDynamoDB:
 
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
+        # As for PostgreSQL: a slow CI runner may miss the default 0.5 s now and then.
+        options = {"timeout_s": 5.0, **options}
         store = DynamoDBStore.from_table(
             self.table, name=name, session=dummy_session(), endpoint_url=URL, **options
         )

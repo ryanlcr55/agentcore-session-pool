@@ -38,6 +38,7 @@ else:
     from agentcore_session_pool import PostgresStore
 
 URL = os.environ.get("TEST_POSTGRES_URL")
+SLOW_RUNNER_S = 5.0  # timeout_s for stores whose tests are not about time
 WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "postgres_worker.py")
 ANY = float("-inf")
 TTL = 30.0
@@ -78,7 +79,10 @@ class OnPostgres:
     def new_store(self, name=None, **options):
         name = name or uuid.uuid4().hex[:8]
         self.names.add(name)
-        store = PostgresStore.from_url(URL, name=name, **{"schema": SCHEMA, **options})
+        # A slow CI runner misses the default 0.5 s deadline now and then (run 4); tests of
+        # deadlines and timeouts pass timeout_s themselves.
+        options = {"schema": SCHEMA, "timeout_s": SLOW_RUNNER_S, **options}
+        store = PostgresStore.from_url(URL, name=name, **options)
         self.stores.append(store)
         return store
 
@@ -106,10 +110,7 @@ class PostgresStoreContract(OnPostgres, StoreContract, unittest.TestCase):
     server's own."""
 
     def new_store(self):
-        # These tests are about answers, not speed: 16 threads on one row of a slow CI
-        # runner waited past the default lock_timeout (a fifth of timeout_s) and got
-        # StoreBusy, which the pool waits out. Timeouts have tests of their own.
-        return super().new_store(server_time=False, timeout_s=5.0)
+        return super().new_store(server_time=False)
 
 
 @needs_server
